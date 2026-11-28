@@ -1,6 +1,6 @@
 module github.com/kradalby/kra
 
-go 1.27.0
+go 1.27.4
 
 require (
 	github.com/arl/statsviz v0.8.2
