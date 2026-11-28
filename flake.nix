@@ -14,7 +14,7 @@
   };
 
   outputs =
-    { self, ... }@args:
+    { ... }@args:
     let
       inputs = (import ./.tack) {
         overrides = args.tackOverrides or { };
@@ -22,63 +22,31 @@
       };
       inherit (inputs) nixpkgs flake-utils;
       kn = inputs.kranix.lib;
-      kraVersion = if (self ? shortRev) then self.shortRev else "dev";
-      vendorHash = "sha256-GYCAUM3+j72swkJSihiHDFz8T93OqvxyWvyahetL32U=";
+      callApp = pkgs: kn.callGoApp pkgs inputs.go ./package.nix { };
+      common = pkgs: {
+        inherit pkgs;
+        root = ./.;
+        pname = "krapage";
+        inherit (callApp pkgs) vendorHash;
+        goSource = inputs.go;
+        embedDirs = [ ./data ];
+        package = callApp pkgs;
+      };
     in
     {
-      overlays.default =
-        _: prev:
-        let
-          pkgs = nixpkgs.legacyPackages.${prev.stdenv.hostPlatform.system};
-          # Track the newest Go in nixpkgs rather than pinning a version.
-          # Bare `buildGoModule`/`pkgs.go` still resolve to the previous
-          # release, so the `Latest` attributes must be named explicitly.
-          buildGo = pkgs.buildGoLatestModule;
-        in
-        {
-          krapage = buildGo {
-            pname = "krapage";
-            version = kraVersion;
-            src = pkgs.nix-gitignore.gitignoreSource [ ] ./.;
-
-            subPackages = [ "cmd/krapage" ];
-
-            inherit vendorHash;
-          };
-
-          # Re-build the Go dev tools against the latest Go so everything
-          # agrees on a single Go version. golangci-lint and gopls already
-          # track it upstream, so they need no override.
-          gofumpt = prev.gofumpt.override { buildGoModule = buildGo; };
-          # goimports ships wrapped with a `go` on PATH. That `go` must be at
-          # least the go.mod directive, or GOTOOLCHAIN=auto tries to fetch a
-          # toolchain from inside the network-less treefmt sandbox.
-          gotools = prev.gotools.override {
-            buildGoModule = buildGo;
-            go = pkgs.go_latest;
-          };
-        };
+      overlays.default = final: _: { krapage = callApp final; };
     }
-    // flake-utils.lib.eachDefaultSystem (
+    // flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ] (
       system:
       let
-        pkgs = import nixpkgs {
-          overlays = [ self.overlays.default ];
-          inherit system;
-        };
-        common = {
-          inherit pkgs;
-          root = ./.;
-          pname = "krapage";
-          version = kraVersion;
-          inherit vendorHash;
-          goPkg = pkgs.go_latest;
-          embedDirs = [ ./data ];
-        };
+        pkgs = nixpkgs.legacyPackages.${system};
+        c = common pkgs;
+        krapage = c.package;
+        inherit (kn.goDevTools c) go golangci-lint;
         buildDeps = with pkgs; [
           git
           gnumake
-          go_latest
+          go
         ];
         devDeps =
           with pkgs;
@@ -119,31 +87,30 @@
         };
 
         # `nix build`
-        packages = with pkgs; {
+        packages = {
           inherit krapage;
-          default = kn.goBuild common;
+          default = krapage;
         };
 
-        formatter = kn.formatter common;
+        formatter = kn.formatter c;
 
         checks = {
-          build = kn.goBuild common;
-          gotest = kn.goTest common;
-          golangci-lint = kn.goLint common;
-          formatting = kn.goFormat common;
+          build = krapage;
+          golangci-lint = kn.goLint c;
+          formatting = kn.goFormat c;
         };
 
         # `nix run`
         apps =
           let
             # mkApp drops meta, and `nix flake check` warns on apps without it.
-            krapage = flake-utils.lib.mkApp { drv = pkgs.krapage; } // {
+            app = flake-utils.lib.mkApp { drv = krapage; } // {
               meta.description = "Run the krapage web server";
             };
           in
           {
-            inherit krapage;
-            default = krapage;
+            krapage = app;
+            default = app;
           };
       }
     )
@@ -168,7 +135,8 @@
                 description = ''
                   krapage package to use
                 '';
-                default = pkgs.krapage;
+                default = callApp pkgs;
+                defaultText = lib.literalExpression "krapage built with kra's pinned Go on the host's pkgs";
               };
 
               user = mkOption {
