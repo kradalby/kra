@@ -1,23 +1,27 @@
 {
   description = "kra - webpage and helper modules";
 
+  # Pins live in .tack/pins.toml (`recomposable = true`); flake.nix only declares
+  # placeholders so plain flakes can `follows` them (manic-systems/tack#260).
   inputs = {
-    nixpkgs.url = "nixpkgs/nixpkgs-unstable";
-    flake-utils.url = "github:numtide/flake-utils";
-    flake-checks.url = "github:kradalby/flake-checks";
-    flake-checks.inputs.nixpkgs.follows = "nixpkgs";
-    flake-checks.inputs.flake-utils.follows = "flake-utils";
+    empty = {
+      url = "file+https://raw.githubusercontent.com/NixOS/nixpkgs/619c39f6eac5d1ed6b8f073a9414baf7034b2356/nixos/tests/empty-file";
+      flake = false;
+    };
+    nixpkgs.follows = "empty";
+    go.follows = "empty";
+    flake-utils.follows = "empty";
   };
 
   outputs =
-    {
-      self,
-      nixpkgs,
-      flake-utils,
-      flake-checks,
-      ...
-    }:
+    { self, ... }@args:
     let
+      inputs = (import ./.tack) {
+        overrides = args.tackOverrides or { };
+        flakeInputs = args;
+      };
+      inherit (inputs) nixpkgs flake-utils;
+      kn = inputs.kranix.lib;
       kraVersion = if (self ? shortRev) then self.shortRev else "dev";
       vendorHash = "sha256-GYCAUM3+j72swkJSihiHDFz8T93OqvxyWvyahetL32U=";
     in
@@ -62,7 +66,6 @@
           overlays = [ self.overlays.default ];
           inherit system;
         };
-        fc = flake-checks.lib;
         common = {
           inherit pkgs;
           root = ./.;
@@ -118,16 +121,16 @@
         # `nix build`
         packages = with pkgs; {
           inherit krapage;
-          default = fc.goBuild common;
+          default = kn.goBuild common;
         };
 
-        formatter = fc.formatter common;
+        formatter = kn.formatter common;
 
         checks = {
-          build = fc.goBuild common;
-          gotest = fc.goTest common;
-          golangci-lint = fc.goLint common;
-          formatting = fc.goFormat common;
+          build = kn.goBuild common;
+          gotest = kn.goTest common;
+          golangci-lint = kn.goLint common;
+          formatting = kn.goFormat common;
         };
 
         # `nix run`
