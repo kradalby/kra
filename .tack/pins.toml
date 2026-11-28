@@ -11,6 +11,7 @@ kra = "gh:kradalby/{path}"
 nixpkgs = "nixpkgs"
 flake-utils = "flake-utils"
 systems = "flake-utils/systems"
+go = "go"
 
 [inputs.nixpkgs]
 url = "gh:NixOS/nixpkgs/nixpkgs-unstable"
@@ -21,3 +22,10 @@ url = "gh:numtide/flake-utils"
 [inputs.kranix]
 url = "kra:kranix"
 
+# Go toolchain for krapage and its dev tools; nixpkgs lags go.dev releases.
+[inputs.go]
+url = "https://go.dev/dl/go{version}.src.tar.gz"
+type = "fixed"
+unpack = "tarball"
+tag = "go{version}"
+tags_from = "gh:golang/go"
