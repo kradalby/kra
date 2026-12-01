@@ -110,6 +110,7 @@ func TestPages(t *testing.T) {
 		"home":   Home,
 		"about":  About,
 		"salary": Salary,
+		"404":    NotFound,
 	} {
 		t.Run(name, func(t *testing.T) {
 			p, err := page()
