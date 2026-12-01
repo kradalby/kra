@@ -2,14 +2,18 @@ package web
 
 import (
 	"context"
+	"errors"
 	"log"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"tailscale.com/ipn/ipnstate"
 )
 
 func TestFirstLabel(t *testing.T) {
@@ -344,5 +348,143 @@ func TestListenAndServeAfterLocalClient(t *testing.T) {
 
 	if err := k.ListenAndServe(ctx); err != nil {
 		t.Fatalf("ListenAndServe() error = %v", err)
+	}
+}
+
+func TestHandleLocalRegistersOnlyOnLocalMux(t *testing.T) {
+	k := mustNewServer(t, ServerConfig{Hostname: "host", LocalAddr: "localhost:0"})
+
+	k.HandleLocal("/public", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("public"))
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/public", nil)
+
+	rec := httptest.NewRecorder()
+	k.mux.ServeHTTP(rec, req)
+	if rec.Body.String() != "public" {
+		t.Errorf("local mux: got %q, want %q", rec.Body.String(), "public")
+	}
+
+	rec = httptest.NewRecorder()
+	k.tsmux.ServeHTTP(rec, req)
+	if rec.Body.String() == "public" {
+		t.Error("ts mux must not serve a local-only handler")
+	}
+}
+
+func TestWithoutOpsHandlers(t *testing.T) {
+	k := mustNewServer(t, ServerConfig{Hostname: "host", LocalAddr: "localhost:0", EnableTailscale: true},
+		WithoutOpsHandlers())
+
+	for _, path := range []string{"/who", "/quitquitquit"} {
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		if _, pattern := k.tsmux.Handler(req); pattern == path {
+			t.Errorf("tsmux still serves %s", path)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	if _, pattern := k.tsmux.Handler(req); pattern != "/metrics" {
+		t.Errorf("tsmux pattern for /metrics = %q, want /metrics", pattern)
+	}
+}
+
+type fakeStatus struct {
+	st  *ipnstate.Status
+	err error
+}
+
+func (f fakeStatus) StatusWithoutPeers(context.Context) (*ipnstate.Status, error) { return f.st, f.err }
+
+func TestOwnHostOnly(t *testing.T) {
+	self := &ipnstate.Status{
+		Self:         &ipnstate.PeerStatus{DNSName: "quiz.tail1234.ts.net."},
+		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.100")},
+	}
+	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+
+	tests := []struct {
+		name string
+		src  fakeStatus
+		host string
+		want int
+	}{
+		{"fqdn", fakeStatus{st: self}, "quiz.tail1234.ts.net", http.StatusOK},
+		{"short name, as Prometheus scrapes", fakeStatus{st: self}, "quiz:80", http.StatusOK},
+		{"address", fakeStatus{st: self}, "100.64.0.100", http.StatusOK},
+		{"rebound name", fakeStatus{st: self}, "quiz.evil.example", http.StatusMisdirectedRequest},
+		{"status fails", fakeStatus{err: errors.New("down")}, "quiz", http.StatusServiceUnavailable},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+			req.Host = tt.host
+			rec := httptest.NewRecorder()
+			ownHostOnly(tt.src, slog.Default(), ok).ServeHTTP(rec, req)
+
+			if rec.Code != tt.want {
+				t.Errorf("status = %d, want %d", rec.Code, tt.want)
+			}
+		})
+	}
+}
+
+// The option must reach what the tailnet listener serves, not only exist.
+func TestTailnetHostCheckWiring(t *testing.T) {
+	self := fakeStatus{st: &ipnstate.Status{
+		Self:         &ipnstate.PeerStatus{DNSName: "quiz.tail1234.ts.net."},
+		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.100")},
+	}}
+
+	for _, tt := range []struct {
+		name string
+		opts []Option
+		want int
+	}{
+		{"off by default", nil, http.StatusOK},
+		{"on", []Option{WithTailnetHostCheck()}, http.StatusMisdirectedRequest},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			k := mustNewServer(t, ServerConfig{Hostname: "quiz", LocalAddr: "localhost:0", EnableTailscale: true}, tt.opts...)
+			k.HandleTSOnly("/admin/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+
+			req := httptest.NewRequest(http.MethodGet, "/admin/", nil)
+			req.Host = "quiz.evil.example"
+			rec := httptest.NewRecorder()
+			k.tsHandler(self).ServeHTTP(rec, req)
+
+			if rec.Code != tt.want {
+				t.Errorf("status = %d, want %d", rec.Code, tt.want)
+			}
+		})
+	}
+}
+
+func TestHostCheckProtectsMonitoring(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		opts []Option
+		want int
+	}{
+		// tsweb lets loopback in; a forwarded request through a proxy is not.
+		{"default", nil, http.StatusOK},
+		{"host check", []Option{WithTailnetHostCheck()}, http.StatusForbidden},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			k := mustNewServer(t, ServerConfig{Hostname: "quiz", LocalAddr: "localhost:0", EnableTailscale: true}, tt.opts...)
+
+			for _, path := range []string{"/metrics", "/debug/statsviz/"} {
+				req := httptest.NewRequest(http.MethodGet, path, nil)
+				req.RemoteAddr = "127.0.0.1:5000"
+				req.Header.Set("X-Forwarded-For", "203.0.113.7")
+				rec := httptest.NewRecorder()
+				k.tsmux.ServeHTTP(rec, req)
+
+				if rec.Code != tt.want {
+					t.Errorf("%s: status = %d, want %d", path, rec.Code, tt.want)
+				}
+			}
+		})
 	}
 }
