@@ -1,12 +1,18 @@
 package html
 
 import (
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chasefleming/elem-go"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/kradalby/kra/data"
+	"github.com/kradalby/kra/golden"
+	"github.com/kradalby/kra/seo"
 )
 
 func TestGravatar(t *testing.T) {
@@ -96,43 +102,19 @@ func TestSalaryRowsPopulated(t *testing.T) {
 	}
 }
 
-func TestHomePage(t *testing.T) {
-	page := Home()
-	rendered := page.Render()
+// The footer's year would make the files go stale every January.
+func TestPages(t *testing.T) {
+	year := "© " + strconv.Itoa(time.Now().Year())
 
-	checks := []string{
-		"<html",
-		"kradalby.no",
-		"Tailscale",
-		"Headscale",
-		"github.com/kradalby",
-		"linkedin.com/in/kradalby",
-	}
-
-	for _, check := range checks {
-		if !strings.Contains(rendered, check) {
-			t.Errorf("Home page should contain %q", check)
-		}
-	}
-}
-
-func TestAboutPage(t *testing.T) {
-	page := About()
-	rendered := page.Render()
-
-	checks := []string{
-		"<html",
-		"About me",
-		"Kristoffer",
-		"Tailscale",
-		"Public speaking",
-		"FOSDEM",
-	}
-
-	for _, check := range checks {
-		if !strings.Contains(rendered, check) {
-			t.Errorf("About page should contain %q", check)
-		}
+	for name, page := range map[string]func() (*elem.Element, error){
+		"home":  Home,
+		"about": About,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, err := page()
+			require.NoError(t, err)
+			golden.HTML(t, name, strings.ReplaceAll(p.Render(), year, "© YEAR"))
+		})
 	}
 }
 
@@ -162,38 +144,10 @@ func TestSalaryPage(t *testing.T) {
 	}
 }
 
-func TestBootstrap(t *testing.T) {
-	page := Bootstrap(PageMeta{Title: "Test Page"}, nil)
-	rendered := page.Render()
-
-	if !strings.Contains(rendered, `lang="en"`) {
-		t.Error("Bootstrap should set lang=en")
-	}
-	if !strings.Contains(rendered, "Test Page - kradalby.no") {
-		t.Error("Bootstrap should format title correctly")
-	}
-	if !strings.Contains(rendered, "charset") {
-		t.Error("Bootstrap should include charset meta")
-	}
-	if !strings.Contains(rendered, "viewport") {
-		t.Error("Bootstrap should include viewport meta")
-	}
-}
-
-func TestBootstrapEmptyTitle(t *testing.T) {
-	page := Bootstrap(PageMeta{}, nil)
-	rendered := page.Render()
-
-	if !strings.Contains(rendered, "kradalby.no") {
-		t.Error("Bootstrap with empty title should still show site name")
-	}
-	if strings.Contains(rendered, " - kradalby.no") {
-		t.Error("Bootstrap with empty title should not have ' - ' prefix")
-	}
-}
-
 func TestPageBase(t *testing.T) {
-	page := PageBase(PageMeta{Title: "Test"})
+	page, err := PageBase(seo.Meta{Title: "Test"})
+	require.NoError(t, err)
+
 	rendered := page.Render()
 
 	if !strings.Contains(rendered, "<nav") {
