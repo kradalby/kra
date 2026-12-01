@@ -17,9 +17,10 @@ import (
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/peercap"
 )
 
-const capName tailcfg.PeerCapability = "kradalby.no/cap/test"
+const capName peercap.Cap = "kradalby.no/cap/test"
 
 const (
 	adminHost = "quiz.tail1234.ts.net"

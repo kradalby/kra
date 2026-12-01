@@ -20,9 +20,10 @@ import (
 	"tailscale.com/client/tailscale" //nolint:staticcheck // SA1019: deprecated, pending migration to client/tailscale/v2
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn/ipnstate"
-	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 	"tailscale.com/tsweb"
+
+	"tailscale.com/tailcfg/peercap"
 
 	"github.com/kradalby/kra/tsauth"
 )
@@ -30,7 +31,7 @@ import (
 // OpsCap is the grant that opens the ops endpoints. One name serves every
 // service, because a grant's dst already says which nodes it covers.
 // {"admin": true} opens all of them, {"metrics": true} only /metrics.
-const OpsCap tailcfg.PeerCapability = "kradalby.no/cap/ops"
+const OpsCap peercap.Cap = "kradalby.no/cap/ops"
 
 type KraWeb struct {
 	// hostname is the name that will be used when joining Tailscale
