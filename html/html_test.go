@@ -107,40 +107,15 @@ func TestPages(t *testing.T) {
 	year := "© " + strconv.Itoa(time.Now().Year())
 
 	for name, page := range map[string]func() (*elem.Element, error){
-		"home":  Home,
-		"about": About,
+		"home":   Home,
+		"about":  About,
+		"salary": Salary,
 	} {
 		t.Run(name, func(t *testing.T) {
 			p, err := page()
 			require.NoError(t, err)
 			golden.HTML(t, name, strings.ReplaceAll(p.Render(), year, "© YEAR"))
 		})
-	}
-}
-
-func TestSalaryPage(t *testing.T) {
-	page, err := Salary()
-	if err != nil {
-		t.Fatalf("Salary() returned error: %v", err)
-	}
-
-	rendered := page.Render()
-
-	checks := []string{
-		"<html",
-		"Salary transparency",
-		"<table",
-		"<thead",
-		"<tbody",
-		"Title",
-		"Start date",
-		"End date",
-	}
-
-	for _, check := range checks {
-		if !strings.Contains(rendered, check) {
-			t.Errorf("Salary page should contain %q", check)
-		}
 	}
 }
 
