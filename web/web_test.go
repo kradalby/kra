@@ -13,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/tailcfg"
 )
 
 func TestFirstLabel(t *testing.T) {
@@ -461,29 +463,98 @@ func TestTailnetHostCheckWiring(t *testing.T) {
 	}
 }
 
-func TestHostCheckProtectsMonitoring(t *testing.T) {
-	for _, tt := range []struct {
-		name string
-		opts []Option
-		want int
+type fakeTailnet struct {
+	fakeStatus
+
+	who map[string]*apitype.WhoIsResponse
+}
+
+func (f fakeTailnet) WhoIs(_ context.Context, addr string) (*apitype.WhoIsResponse, error) {
+	w, ok := f.who[addr]
+	if !ok {
+		return nil, errors.New("no peer with that address")
+	}
+
+	return w, nil
+}
+
+func opsPeer(caps ...string) *apitype.WhoIsResponse {
+	w := &apitype.WhoIsResponse{
+		Node:        &tailcfg.Node{ComputedName: "peer"},
+		UserProfile: &tailcfg.UserProfile{LoginName: "peer@example.com"},
+		CapMap:      tailcfg.PeerCapMap{},
+	}
+	for _, c := range caps {
+		w.CapMap[OpsCap] = append(w.CapMap[OpsCap], tailcfg.RawMessage(c))
+	}
+
+	return w
+}
+
+func TestOpsNeedTheOpsCap(t *testing.T) {
+	const (
+		admin    = "100.64.0.1:40000"
+		scraper  = "100.64.0.2:40000"
+		stranger = "100.64.0.3:40000"
+	)
+
+	k := mustNewServer(t, ServerConfig{Hostname: "quiz", LocalAddr: "localhost:0", EnableTailscale: true})
+	// As the homekit bridges do: more specific than /debug/, so it outranks it.
+	own := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+	k.Handle("/debug/hap", own)
+	k.HandleFunc("GET /debug/eventbus", own)
+	k.HandleTSOnly("GET /metrics", own)
+	// A host pattern is tried before every host-less one.
+	k.Handle("quiz/{x}/pin", own)
+	k.Handle("/public", own)
+	k.tailnet = fakeTailnet{
+		fakeStatus: fakeStatus{st: &ipnstate.Status{
+			Self:         &ipnstate.PeerStatus{DNSName: "quiz.tail1234.ts.net."},
+			TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.100")},
+		}},
+		who: map[string]*apitype.WhoIsResponse{
+			admin:    opsPeer(`{"admin":true}`),
+			scraper:  opsPeer(`{"metrics":true}`),
+			stranger: opsPeer(),
+		},
+	}
+
+	tests := []struct {
+		name, from, method, path, host string
+		want                           int
 	}{
-		// tsweb lets loopback in; a forwarded request through a proxy is not.
-		{"default", nil, http.StatusOK},
-		{"host check", []Option{WithTailnetHostCheck()}, http.StatusForbidden},
-	} {
+		{"admin reads metrics", admin, http.MethodGet, "/metrics", "quiz", http.StatusOK},
+		{"admin opens debug", admin, http.MethodGet, "/debug/", "quiz", http.StatusOK},
+		{"admin opens statsviz", admin, http.MethodGet, "/debug/statsviz/", "quiz", http.StatusOK},
+		// GET, so the handler answers without stopping the test process.
+		{"admin reaches quit", admin, http.MethodGet, "/quitquitquit", "quiz", http.StatusMethodNotAllowed},
+		{"scraper reads metrics by short name", scraper, http.MethodGet, "/metrics", "quiz:80", http.StatusOK},
+		{"scraper gets no debug", scraper, http.MethodGet, "/debug/", "quiz", http.StatusForbidden},
+		{"scraper gets no pprof", scraper, http.MethodGet, "/debug/pprof/", "quiz", http.StatusForbidden},
+		{"scraper cannot quit", scraper, http.MethodPost, "/quitquitquit", "quiz", http.StatusForbidden},
+		{"scraper is not told who", scraper, http.MethodGet, "/who", "quiz", http.StatusForbidden},
+		{"stranger gets no metrics", stranger, http.MethodGet, "/metrics", "quiz", http.StatusForbidden},
+		{"stranger cannot quit", stranger, http.MethodPost, "/quitquitquit", "quiz", http.StatusForbidden},
+		{"stranger gets no statsviz", stranger, http.MethodGet, "/debug/statsviz/", "quiz", http.StatusForbidden},
+		{"admin reaches a caller's debug page", admin, http.MethodGet, "/debug/hap", "quiz", http.StatusOK},
+		{"stranger gets no caller's debug page", stranger, http.MethodGet, "/debug/hap", "quiz", http.StatusForbidden},
+		{"scraper gets no caller's debug page", scraper, http.MethodGet, "/debug/eventbus", "quiz", http.StatusForbidden},
+		{"stranger gets no method-qualified metrics", stranger, http.MethodGet, "/metrics", "quiz", http.StatusForbidden},
+		{"stranger gets nothing through a host pattern", stranger, http.MethodGet, "/debug/pin", "quiz", http.StatusForbidden},
+		{"stranger gets nothing by a doubled slash", stranger, http.MethodGet, "//debug/hap", "quiz", http.StatusForbidden},
+		{"stranger reads a public page", stranger, http.MethodGet, "/public", "quiz", http.StatusOK},
+		{"admin through a rebound name", admin, http.MethodGet, "/metrics", "quiz.evil.example", http.StatusForbidden},
+	}
+	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			k := mustNewServer(t, ServerConfig{Hostname: "quiz", LocalAddr: "localhost:0", EnableTailscale: true}, tt.opts...)
+			req := httptest.NewRequest(tt.method, tt.path, nil)
+			req.RemoteAddr = tt.from
+			req.Host = tt.host
+			rec := httptest.NewRecorder()
+			k.tsHandler(nil).ServeHTTP(rec, req)
 
-			for _, path := range []string{"/metrics", "/debug/statsviz/"} {
-				req := httptest.NewRequest(http.MethodGet, path, nil)
-				req.RemoteAddr = "127.0.0.1:5000"
-				req.Header.Set("X-Forwarded-For", "203.0.113.7")
-				rec := httptest.NewRecorder()
-				k.tsmux.ServeHTTP(rec, req)
-
-				if rec.Code != tt.want {
-					t.Errorf("%s: status = %d, want %d", path, rec.Code, tt.want)
-				}
+			if rec.Code != tt.want {
+				t.Errorf("status = %d, want %d", rec.Code, tt.want)
 			}
 		})
 	}

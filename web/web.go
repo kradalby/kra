@@ -11,18 +11,26 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"strings"
 	"time"
 
 	"github.com/arl/statsviz"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"tailscale.com/client/tailscale" //nolint:staticcheck // SA1019: deprecated, pending migration to client/tailscale/v2
+	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 	"tailscale.com/tsweb"
 
 	"github.com/kradalby/kra/tsauth"
 )
+
+// OpsCap is the grant that opens the ops endpoints. One name serves every
+// service, because a grant's dst already says which nodes it covers.
+// {"admin": true} opens all of them, {"metrics": true} only /metrics.
+const OpsCap tailcfg.PeerCapability = "kradalby.no/cap/ops"
 
 type KraWeb struct {
 	// hostname is the name that will be used when joining Tailscale
@@ -45,6 +53,11 @@ type KraWeb struct {
 	mux   *http.ServeMux
 	tsmux *http.ServeMux
 	tsSrv *tsnet.Server
+
+	// tailnet identifies ops callers; a test swaps in a fake.
+	tailnet tsauth.Tailnet
+	// opsAdmin and opsMetrics are tsmux behind OpsCap.
+	opsAdmin, opsMetrics http.Handler
 
 	debugHandler *tsweb.DebugHandler
 }
@@ -87,9 +100,8 @@ func WithTailscaleStateDir(dir string) Option {
 	}
 }
 
-// WithoutOpsHandlers leaves /who and /quitquitquit off the tailnet listener.
-// /quitquitquit exits the process for any peer that can reach the node, so a
-// service with an admin surface should not carry it.
+// WithoutOpsHandlers leaves /who and /quitquitquit off the tailnet listener,
+// for a service where not even an OpsCap admin should stop the process.
 func WithoutOpsHandlers() Option {
 	return func(kw *KraWeb) {
 		kw.noOps = true
@@ -99,8 +111,7 @@ func WithoutOpsHandlers() Option {
 // WithTailnetHostCheck refuses every tailnet request whose Host is not this
 // node's MagicDNS name, short name or tailnet address. It keeps /debug,
 // /metrics and any tailnet-only page out of reach of a browser whose DNS was
-// rebound to the node's address, and puts /metrics and statsviz behind
-// tsweb.Protected, as tsweb already does for the rest of /debug.
+// rebound to the node's address. The ops endpoints check their Host always.
 func WithTailnetHostCheck() Option {
 	return func(kw *KraWeb) {
 		kw.hostCheck = true
@@ -165,26 +176,95 @@ func NewServer(cfg ServerConfig, opts ...Option) (*KraWeb, error) {
 		Dir:        k.tsStateDir,
 	}
 
-	k.debugHandler = tsweb.Debugger(k.tsmux)
+	k.tailnet = lazyTailnet{k.tsSrv}
 
-	if err := k.registerStatsviz(); err == nil {
+	// A mux of their own, so one gate covers all the ops endpoints.
+	ops := http.NewServeMux()
+	k.debugHandler = tsweb.Debugger(ops)
+
+	if err := statsviz.Register(ops); err == nil {
 		k.debugHandler.URL("/debug/statsviz", "Statsviz (visualise go metrics)")
 	} else {
 		k.logger.Warn("failed to register statsviz", slog.Any("error", err))
 	}
 
-	metrics := promhttp.Handler()
-	if k.hostCheck {
-		// The same peer and forwarded-header check /debug gets.
-		metrics = tsweb.Protected(metrics)
-	}
-	k.tsmux.Handle("/metrics", metrics)
+	ops.Handle("/who", http.HandlerFunc(k.handleWho))
+	ops.Handle("/quitquitquit", http.HandlerFunc(handleQuit))
+
+	k.tsmux.Handle("/debug/", ops)
+	k.tsmux.Handle("/metrics", promhttp.Handler())
 	if !k.noOps {
-		k.tsmux.Handle("/who", http.HandlerFunc(k.handleWho))
-		k.tsmux.Handle("/quitquitquit", http.HandlerFunc(handleQuit))
+		k.tsmux.Handle("/who", ops)
+		k.tsmux.Handle("/quitquitquit", ops)
+	}
+
+	// The gates wrap the whole mux and tsHandler picks by request path: a
+	// caller's own pattern can outrank ours on the mux, but not get past.
+	if k.opsAdmin, err = k.requireOps(k.tsmux, nil); err != nil {
+		return nil, err
+	}
+
+	if k.opsMetrics, err = k.requireOps(k.tsmux, func(c tsauth.Cap) bool { return c.Admin || c.Metrics }); err != nil {
+		return nil, err
 	}
 
 	return k, nil
+}
+
+// opsPath reports whether path is an ops endpoint, and whether a
+// metrics-only grant opens it.
+func opsPath(path string) (ops, metrics bool) {
+	switch {
+	case path == "/metrics":
+		return true, true
+	case path == "/who", path == "/quitquitquit", path == "/debug", strings.HasPrefix(path, "/debug/"):
+		return true, false
+	default:
+		return false, false
+	}
+}
+
+// requireOps puts next behind OpsCap.
+func (k *KraWeb) requireOps(next http.Handler, allow func(tsauth.Cap) bool) (http.Handler, error) {
+	return tsauth.Require(tsauth.Config{
+		Cap: OpsCap,
+		// Through k, so the gate sees a tailnet set after NewServer.
+		Tailnet: opsTailnet{k},
+		Allow:   allow,
+		Log:     k.logger,
+	}, next)
+}
+
+type opsTailnet struct{ k *KraWeb }
+
+func (o opsTailnet) WhoIs(ctx context.Context, addr string) (*apitype.WhoIsResponse, error) {
+	return o.k.tailnet.WhoIs(ctx, addr)
+}
+
+func (o opsTailnet) StatusWithoutPeers(ctx context.Context) (*ipnstate.Status, error) {
+	return o.k.tailnet.StatusWithoutPeers(ctx)
+}
+
+// lazyTailnet asks tsnet for its client per request: asking in NewServer
+// would start the node before the caller is ready to serve.
+type lazyTailnet struct{ srv *tsnet.Server }
+
+func (l lazyTailnet) WhoIs(ctx context.Context, addr string) (*apitype.WhoIsResponse, error) {
+	lc, err := l.srv.LocalClient()
+	if err != nil {
+		return nil, err
+	}
+
+	return lc.WhoIs(ctx, addr)
+}
+
+func (l lazyTailnet) StatusWithoutPeers(ctx context.Context) (*ipnstate.Status, error) {
+	lc, err := l.srv.LocalClient()
+	if err != nil {
+		return nil, err
+	}
+
+	return lc.StatusWithoutPeers(ctx)
 }
 
 func (k *KraWeb) resolveAuthKey() (string, error) {
@@ -245,6 +325,9 @@ func (k *KraWeb) DebugHandler() *tsweb.DebugHandler {
 	return k.debugHandler
 }
 
+// Handle registers handler on both listeners. Under an ops path (/debug/…,
+// /metrics, /who, /quitquitquit) the tailnet side needs OpsCap; the local
+// side cannot tell callers apart and stays open.
 func (k *KraWeb) Handle(pattern string, handler http.Handler) {
 	k.mux.Handle(pattern, handler)
 	k.tsmux.Handle(pattern, handler)
@@ -261,6 +344,8 @@ func (k *KraWeb) HandleLocal(pattern string, handler http.Handler) {
 	k.mux.Handle(pattern, handler)
 }
 
+// HandleTSOnly registers handler on the tailnet listener only. A request for
+// an ops path needs OpsCap whatever the pattern.
 func (k *KraWeb) HandleTSOnly(pattern string, handler http.Handler) {
 	k.tsmux.Handle(pattern, handler)
 }
@@ -387,30 +472,26 @@ type statusSource interface {
 	StatusWithoutPeers(ctx context.Context) (*ipnstate.Status, error)
 }
 
-// registerStatsviz mounts statsviz on the tailnet mux, behind tsweb.Protected
-// under WithTailnetHostCheck.
-func (k *KraWeb) registerStatsviz() error {
-	if !k.hostCheck {
-		return statsviz.Register(k.tsmux)
-	}
-
-	sv := http.NewServeMux()
-	if err := statsviz.Register(sv); err != nil {
-		return err
-	}
-
-	k.tsmux.Handle("/debug/statsviz/", tsweb.Protected(sv))
-
-	return nil
-}
-
 // tsHandler is what the tailnet listener serves.
 func (k *KraWeb) tsHandler(src statusSource) http.Handler {
+	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Cleaned as the mux will clean it, so no spelling of an ops path
+		// arrives there ungated.
+		switch ops, metrics := opsPath(path.Clean("/" + r.URL.Path)); {
+		case metrics:
+			k.opsMetrics.ServeHTTP(w, r)
+		case ops:
+			k.opsAdmin.ServeHTTP(w, r)
+		default:
+			k.tsmux.ServeHTTP(w, r)
+		}
+	})
+
 	if !k.hostCheck {
-		return k.tsmux
+		return h
 	}
 
-	return ownHostOnly(src, k.logger, k.tsmux)
+	return ownHostOnly(src, k.logger, h)
 }
 
 // ownHostOnly asks the node for its names on every request, so a renamed node
