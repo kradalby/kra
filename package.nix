@@ -11,6 +11,7 @@ buildGoModule {
       (lib.fileset.fileFilter (f: f.hasExt "go") ./.)
       ./data/salary.yaml
       # Golden files: the build runs the tests.
+      ./html/testdata
       ./seo/testdata
     ];
   };

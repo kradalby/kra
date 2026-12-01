@@ -9,8 +9,12 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
+
+	"github.com/chasefleming/elem-go"
 
 	"github.com/kradalby/kra/html"
+	"github.com/kradalby/kra/render"
 	"github.com/kradalby/kra/util"
 	"github.com/kradalby/kra/web"
 )
@@ -53,11 +57,19 @@ var (
 	)
 )
 
-func handler(page string) http.Handler {
+// page renders on first request and again each day, so the footer's year
+// follows the calendar without a restart.
+func page(store *render.Store, log *slog.Logger, key string, build func() (*elem.Element, error)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(page))
+		p, err := store.Get(r.Context(), key, func(context.Context) (*elem.Element, error) { return build() })
+		if err != nil {
+			log.Error("rendering page", "path", key, "err", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+
+			return
+		}
+
+		p.ServeHTTP(w, r)
 	})
 }
 
@@ -83,14 +95,16 @@ func main() {
 		log.Fatalf("failed to create server: %v", err)
 	}
 
-	k.Handle("/", handler(html.Home().Render()))
-	k.Handle("/about", handler(html.About().Render()))
-
-	salaryPage, err := html.Salary()
-	if err != nil {
-		log.Fatalf("failed to render salary page: %v", err)
+	store := render.New(time.Now)
+	pages := map[string]func() (*elem.Element, error){
+		"/":       html.Home,
+		"/about":  html.About,
+		"/salary": html.Salary,
 	}
-	k.Handle("/salary", handler(salaryPage.Render()))
+
+	for path, build := range pages {
+		k.Handle(path, page(store, slogger, path, build))
+	}
 
 	ctx, cancel := signal.NotifyContext(
 		context.Background(),

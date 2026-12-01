@@ -13,11 +13,12 @@ import (
 	a "github.com/chasefleming/elem-go/attrs"
 
 	"github.com/kradalby/kra/data"
+	"github.com/kradalby/kra/seo"
 )
 
 const (
 	siteName = "kradalby.no"
-	siteURL  = "https://kradalby.no"
+	SiteURL  = "https://kradalby.no"
 )
 
 // renderAttrs renders HTML attributes from a Props map with proper escaping.
@@ -85,24 +86,13 @@ func LinkElem(href string, element elem.Node, extraProps ...a.Props) *elem.Eleme
 	)
 }
 
-// formatTitle formats a page title with the site name.
-func formatTitle(title string) string {
-	if title == "" {
-		return siteName
+func Bootstrap(meta seo.Meta, props a.Props, children ...elem.Node) (*elem.Element, error) {
+	tags, err := seo.Tags(SiteURL, meta)
+	if err != nil {
+		return nil, err
 	}
 
-	return fmt.Sprintf("%s - %s", title, siteName)
-}
-
-// PageMeta holds metadata for a page.
-type PageMeta struct {
-	Title       string
-	Description string
-	Path        string
-}
-
-func Bootstrap(meta PageMeta, props a.Props, children ...elem.Node) *elem.Element {
-	headChildren := []elem.Node{
+	head := append([]elem.Node{
 		elem.Meta(a.Props{
 			a.Charset: "utf-8",
 		}),
@@ -110,81 +100,31 @@ func Bootstrap(meta PageMeta, props a.Props, children ...elem.Node) *elem.Elemen
 			a.Name:    "viewport",
 			a.Content: "width=device-width, initial-scale=1",
 		}),
-		elem.Title(nil, elem.Text(formatTitle(meta.Title))),
 		elem.Script(a.Props{
 			a.Src:             "https://umami.kradalby.no/script.js",
 			a.Async:           "true",
 			"data-website-id": "a3ba0493-127b-4de7-a889-f029c9ef5726",
 		}),
-	}
+	}, tags...)
 
-	if meta.Description != "" {
-		headChildren = append(
-			headChildren,
-			elem.Meta(a.Props{
-				a.Name:    "description",
-				a.Content: meta.Description,
-			}),
-		)
-	}
-
-	headChildren = append(
-		headChildren,
-		elem.Meta(a.Props{
-			"property": "og:title",
-			a.Content:  formatTitle(meta.Title),
-		}),
-	)
-
-	if meta.Description != "" {
-		headChildren = append(
-			headChildren,
-			elem.Meta(a.Props{
-				"property": "og:description",
-				a.Content:  meta.Description,
-			}),
-		)
-	}
-
-	if meta.Path != "" {
-		ogURL := siteURL + meta.Path
-		headChildren = append(
-			headChildren,
-			elem.Meta(a.Props{
-				"property": "og:url",
-				a.Content:  ogURL,
-			}),
-			elem.Raw(fmt.Sprintf(`<link rel="canonical" href="%s" />`, html.EscapeString(ogURL))),
-		)
-	}
-
-	headChildren = append(
-		headChildren,
-		elem.Meta(a.Props{
-			"property": "og:type",
-			a.Content:  "website",
-		}),
-	)
-
-	content := elem.Html(
+	return elem.Html(
 		a.Props{
 			a.Lang: "en",
 		},
-		elem.Head(nil, headChildren...),
+		elem.Head(nil, head...),
 		elem.Body(
 			props,
 			children...,
 		),
-	)
-
-	return content
+	), nil
 }
 
-func PageBase(meta PageMeta, children ...elem.Node) *elem.Element {
+func PageBase(meta seo.Meta, children ...elem.Node) (*elem.Element, error) {
+	meta.SiteName = siteName
 	main := append([]elem.Node{
 		elem.Header(
 			nil,
-			elem.H1(nil, elem.Text(formatTitle(meta.Title))),
+			elem.H1(nil, elem.Text(meta.FullTitle())),
 		),
 	}, children...)
 	return Bootstrap(
@@ -233,12 +173,31 @@ func PageBase(meta PageMeta, children ...elem.Node) *elem.Element {
 	)
 }
 
-func Home() *elem.Element {
+// Search engines read these as the site's owner and the site itself.
+var (
+	person = map[string]any{
+		"@type":    "Person",
+		"name":     "Kristoffer Dalby",
+		"url":      SiteURL + "/",
+		"jobTitle": "Software engineer",
+		"worksFor": map[string]string{"@type": "Organization", "name": "Tailscale"},
+		"sameAs": []string{
+			"https://github.com/kradalby",
+			"https://linkedin.com/in/kradalby",
+			"https://instagram.com/kradalby",
+			"https://twitter.com/kradalby",
+		},
+	}
+	website = map[string]string{"@type": "WebSite", "name": siteName, "url": SiteURL + "/"}
+)
+
+func Home() (*elem.Element, error) {
 	return PageBase(
-		PageMeta{
+		seo.Meta{
 			Title:       "Kristoffer Dalby",
 			Description: "Software engineer at Tailscale and maintainer of Headscale.",
 			Path:        "/",
+			JSONLD:      []any{person, website},
 		},
 		Gravatar(400),
 		elem.P(
@@ -260,9 +219,9 @@ func Home() *elem.Element {
 	)
 }
 
-func About() *elem.Element {
+func About() (*elem.Element, error) {
 	return PageBase(
-		PageMeta{
+		seo.Meta{
 			Title:       "About me",
 			Description: "About Kristoffer Dalby - software engineer, traveller, boulderer.",
 			Path:        "/about",
@@ -345,7 +304,7 @@ func Salary() (*elem.Element, error) {
 	}
 
 	return PageBase(
-		PageMeta{
+		seo.Meta{
 			Title:       "Salary transparency",
 			Description: "Kristoffer Dalby's salary history for pay transparency.",
 			Path:        "/salary",
@@ -419,7 +378,7 @@ func Salary() (*elem.Element, error) {
 				"The best way to help out is to join in and publish your salary information, that way more people get more knowledge and we can remove even more of the stigma related to salaries and make sure people are treated fairly.",
 			),
 		),
-	), nil
+	)
 }
 
 func SalaryRows(items data.Salaries) []elem.Node {
