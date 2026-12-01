@@ -10,6 +10,8 @@ buildGoModule {
       ./go.sum
       (lib.fileset.fileFilter (f: f.hasExt "go") ./.)
       ./data/salary.yaml
+      # Golden files: the build runs the tests.
+      ./seo/testdata
     ];
   };
   vendorHash = "sha256-OouRgzbkOBEMvP/70EOXA931rq6EPrfG6/OmDVrS+y4=";
