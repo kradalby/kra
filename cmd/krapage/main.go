@@ -76,6 +76,24 @@ func page(store *render.Store, log *slog.Logger, key string, build func() (*elem
 	})
 }
 
+// notFound answers paths no page owns with 404, so search engines do not
+// index every typo as a copy of the home page.
+func notFound(store *render.Store, log *slog.Logger) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, err := store.Get(r.Context(), "404", func(context.Context) (*elem.Element, error) { return html.NotFound() })
+		if err != nil {
+			log.Error("rendering page", "path", "404", "err", err)
+			http.Error(w, "not found", http.StatusNotFound)
+
+			return
+		}
+
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write(p.HTML())
+	})
+}
+
 func main() {
 	flag.Parse()
 
@@ -106,8 +124,15 @@ func main() {
 	}
 
 	var sitemapPages []seo.Page
+	k.Handle("/", notFound(store, slogger))
+
 	for path, build := range pages {
-		k.Handle(path, page(store, slogger, path, build))
+		pattern := path
+		if path == "/" {
+			pattern = "/{$}" // "/" alone would match every path
+		}
+
+		k.Handle(pattern, page(store, slogger, path, build))
 		sitemapPages = append(sitemapPages, seo.Page{Path: path})
 	}
 
