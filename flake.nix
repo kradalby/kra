@@ -96,6 +96,13 @@
 
         checks = {
           build = krapage;
+          gotest-race = kn.goTest (
+            c
+            // {
+              goRace = true;
+              testFlags = [ "-shuffle=on" ];
+            }
+          );
           golangci-lint = kn.goLint c;
           formatting = kn.goFormat c;
         };
