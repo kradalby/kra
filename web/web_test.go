@@ -508,10 +508,10 @@ func TestOpsNeedTheOpsCap(t *testing.T) {
 	k.Handle("quiz/{x}/pin", own)
 	k.Handle("/public", own)
 	k.tailnet = fakeTailnet{
-		fakeStatus: fakeStatus{st: &ipnstate.Status{
+		st: &ipnstate.Status{
 			Self:         &ipnstate.PeerStatus{DNSName: "quiz.tail1234.ts.net."},
 			TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.100")},
-		}},
+		},
 		who: map[string]*apitype.WhoIsResponse{
 			admin:    opsPeer(`{"admin":true}`),
 			scraper:  opsPeer(`{"metrics":true}`),

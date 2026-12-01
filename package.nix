@@ -14,7 +14,7 @@ buildGoModule {
       ./seo/testdata
     ];
   };
-  vendorHash = "sha256-OouRgzbkOBEMvP/70EOXA931rq6EPrfG6/OmDVrS+y4=";
+  vendorHash = "sha256-PEafgjRVz9euT4qH1iUa8jxXmybyLFlXeB2r241jtwo=";
   meta = {
     description = "kradalby's webpage";
     mainProgram = "krapage";

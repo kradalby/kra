@@ -26,6 +26,7 @@ import (
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tailcfg/peercap"
 )
 
 // Cap is a capability grant's value. {"admin": true} lets a caller in;
@@ -65,7 +66,7 @@ type Denial struct {
 // Config configures Require.
 type Config struct {
 	// Cap is the capability name, e.g. "kradalby.no/cap/leidenquiz".
-	Cap tailcfg.PeerCapability
+	Cap peercap.Cap
 	// Tailnet identifies callers. Required unless Dev.
 	Tailnet Tailnet
 	// Dev lets every caller in as DevUser when both the connection and the
@@ -202,11 +203,11 @@ func identify(cfg Config, r *http.Request) (User, Denial) {
 
 // HasAdminCap reports whether the grants hold {"admin": true} for name.
 // A missing capability or a malformed value is no.
-func HasAdminCap(cm tailcfg.PeerCapMap, name tailcfg.PeerCapability) bool {
+func HasAdminCap(cm tailcfg.PeerCapMap, name peercap.Cap) bool {
 	return hasCap(cm, name, nil)
 }
 
-func hasCap(cm tailcfg.PeerCapMap, name tailcfg.PeerCapability, allow func(Cap) bool) bool {
+func hasCap(cm tailcfg.PeerCapMap, name peercap.Cap, allow func(Cap) bool) bool {
 	if allow == nil {
 		allow = func(c Cap) bool { return c.Admin }
 	}
