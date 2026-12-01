@@ -12,6 +12,7 @@ package tsauth
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -27,9 +28,11 @@ import (
 	"tailscale.com/tailcfg"
 )
 
-// Cap is a capability grant's value; only {"admin": true} lets a caller in.
+// Cap is a capability grant's value. {"admin": true} lets a caller in;
+// {"metrics": true} only where Config.Allow accepts it.
 type Cap struct {
-	Admin bool `json:"admin"`
+	Admin   bool `json:"admin"`
+	Metrics bool `json:"metrics"`
 }
 
 // Tailnet is the local node as Require asks it about callers and itself:
@@ -70,6 +73,8 @@ type Config struct {
 	// startup, so a wrong bind fails before the first request.
 	Dev     bool
 	DevUser User
+	// Allow picks the grant values that let a caller in; nil wants Admin.
+	Allow func(Cap) bool
 	// Deny writes the refusal; nil writes a plain 403.
 	Deny func(w http.ResponseWriter, r *http.Request, d Denial)
 	// Log records every refusal; nil is slog.Default().
@@ -188,7 +193,7 @@ func identify(cfg Config, r *http.Request) (User, Denial) {
 		u.Node = who.Node.ComputedName
 	}
 
-	if !HasAdminCap(who.CapMap, cfg.Cap) {
+	if !hasCap(who.CapMap, cfg.Cap, cfg.Allow) {
 		return u, Denial{Code: CodeForbidden, Reason: "no " + string(cfg.Cap) + " grant", User: u}
 	}
 
@@ -198,12 +203,21 @@ func identify(cfg Config, r *http.Request) (User, Denial) {
 // HasAdminCap reports whether the grants hold {"admin": true} for name.
 // A missing capability or a malformed value is no.
 func HasAdminCap(cm tailcfg.PeerCapMap, name tailcfg.PeerCapability) bool {
-	caps, err := tailcfg.UnmarshalCapJSON[Cap](cm, name)
-	if err != nil {
-		return false
+	return hasCap(cm, name, nil)
+}
+
+func hasCap(cm tailcfg.PeerCapMap, name tailcfg.PeerCapability, allow func(Cap) bool) bool {
+	if allow == nil {
+		allow = func(c Cap) bool { return c.Admin }
 	}
 
-	return slices.ContainsFunc(caps, func(c Cap) bool { return c.Admin })
+	// Value by value: grants merge across policy rules, so one malformed
+	// value elsewhere must not take a good one down with it.
+	return slices.ContainsFunc(cm[name], func(raw tailcfg.RawMessage) bool {
+		var c Cap
+
+		return json.Unmarshal([]byte(raw), &c) == nil && allow(c)
+	})
 }
 
 // RequestHost is r's Host without port, brackets or trailing dot, lowercased.

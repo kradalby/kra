@@ -242,6 +242,8 @@ func TestHasAdminCap(t *testing.T) {
 		{"false", []string{`{"admin":false}`}, false},
 		{"empty", []string{`{}`}, false},
 		{"malformed", []string{`"admin"`}, false},
+		{"malformed beside a good one", []string{`{"admin":"yes"}`, `{"admin":true}`}, true},
+		{"metrics is not admin", []string{`{"metrics":true}`}, false},
 		{"none", nil, false},
 	}
 	for _, tt := range tests {
@@ -252,6 +254,27 @@ func TestHasAdminCap(t *testing.T) {
 
 	require.False(t, HasAdminCap(peer("x@example.com", "X", `{"admin":true}`).CapMap, "kradalby.no/cap/other"),
 		"a grant for another app is not this one")
+}
+
+func TestAllowPicksTheGrant(t *testing.T) {
+	tn := newFakeTailnet()
+	tn.who[monitor] = peer("tagged-devices", "", `{"metrics":true}`)
+
+	h, _ := newHandler(t, Config{Tailnet: tn, Allow: func(c Cap) bool { return c.Admin || c.Metrics }})
+
+	for from, want := range map[string]int{
+		monitor:  http.StatusOK,
+		kristine: http.StatusOK,
+		anders:   http.StatusForbidden,
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = from
+		req.Host = adminHost
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		require.Equal(t, want, rec.Code, from)
+	}
 }
 
 func TestDisplayNameFallsBackToLogin(t *testing.T) {
