@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 
 	"github.com/kradalby/kra/html"
 	"github.com/kradalby/kra/render"
+	"github.com/kradalby/kra/seo"
 	"github.com/kradalby/kra/util"
 	"github.com/kradalby/kra/web"
 )
@@ -102,9 +105,29 @@ func main() {
 		"/salary": html.Salary,
 	}
 
+	var sitemapPages []seo.Page
 	for path, build := range pages {
 		k.Handle(path, page(store, slogger, path, build))
+		sitemapPages = append(sitemapPages, seo.Page{Path: path})
 	}
+
+	slices.SortFunc(sitemapPages, func(a, b seo.Page) int { return strings.Compare(a.Path, b.Path) })
+
+	sitemap, err := seo.Sitemap(html.SiteURL, sitemapPages)
+	if err != nil {
+		log.Fatalf("failed to build sitemap: %v", err)
+	}
+
+	robots := seo.Robots(html.SiteURL, false)
+
+	k.HandleFunc("/robots.txt", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte(robots))
+	})
+	k.HandleFunc("/sitemap.xml", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		_, _ = w.Write(sitemap)
+	})
 
 	ctx, cancel := signal.NotifyContext(
 		context.Background(),
