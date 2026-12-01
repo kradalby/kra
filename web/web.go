@@ -17,8 +17,11 @@ import (
 	"github.com/arl/statsviz"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"tailscale.com/client/tailscale" //nolint:staticcheck // SA1019: deprecated, pending migration to client/tailscale/v2
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tsnet"
 	"tailscale.com/tsweb"
+
+	"github.com/kradalby/kra/tsauth"
 )
 
 type KraWeb struct {
@@ -34,6 +37,10 @@ type KraWeb struct {
 	logger     *slog.Logger
 	stdLogger  *log.Logger
 	enableTS   bool
+	// noOps leaves /who and /quitquitquit off the tailnet mux.
+	noOps bool
+	// hostCheck refuses tailnet requests whose Host is not this node.
+	hostCheck bool
 
 	mux   *http.ServeMux
 	tsmux *http.ServeMux
@@ -77,6 +84,26 @@ func WithTailscale(b bool) Option {
 func WithTailscaleStateDir(dir string) Option {
 	return func(kw *KraWeb) {
 		kw.tsStateDir = dir
+	}
+}
+
+// WithoutOpsHandlers leaves /who and /quitquitquit off the tailnet listener.
+// /quitquitquit exits the process for any peer that can reach the node, so a
+// service with an admin surface should not carry it.
+func WithoutOpsHandlers() Option {
+	return func(kw *KraWeb) {
+		kw.noOps = true
+	}
+}
+
+// WithTailnetHostCheck refuses every tailnet request whose Host is not this
+// node's MagicDNS name, short name or tailnet address. It keeps /debug,
+// /metrics and any tailnet-only page out of reach of a browser whose DNS was
+// rebound to the node's address, and puts /metrics and statsviz behind
+// tsweb.Protected, as tsweb already does for the rest of /debug.
+func WithTailnetHostCheck() Option {
+	return func(kw *KraWeb) {
+		kw.hostCheck = true
 	}
 }
 
@@ -140,15 +167,22 @@ func NewServer(cfg ServerConfig, opts ...Option) (*KraWeb, error) {
 
 	k.debugHandler = tsweb.Debugger(k.tsmux)
 
-	if err := statsviz.Register(k.tsmux); err == nil {
+	if err := k.registerStatsviz(); err == nil {
 		k.debugHandler.URL("/debug/statsviz", "Statsviz (visualise go metrics)")
 	} else {
 		k.logger.Warn("failed to register statsviz", slog.Any("error", err))
 	}
 
-	k.tsmux.Handle("/metrics", promhttp.Handler())
-	k.tsmux.Handle("/who", http.HandlerFunc(k.handleWho))
-	k.tsmux.Handle("/quitquitquit", http.HandlerFunc(handleQuit))
+	metrics := promhttp.Handler()
+	if k.hostCheck {
+		// The same peer and forwarded-header check /debug gets.
+		metrics = tsweb.Protected(metrics)
+	}
+	k.tsmux.Handle("/metrics", metrics)
+	if !k.noOps {
+		k.tsmux.Handle("/who", http.HandlerFunc(k.handleWho))
+		k.tsmux.Handle("/quitquitquit", http.HandlerFunc(handleQuit))
+	}
 
 	return k, nil
 }
@@ -220,6 +254,13 @@ func (k *KraWeb) HandleFunc(pattern string, handler http.HandlerFunc) {
 	k.Handle(pattern, handler)
 }
 
+// HandleLocal registers handler on the local listener only. Use it for public
+// pages that load third-party scripts, so they never share an origin with a
+// tailnet-only admin.
+func (k *KraWeb) HandleLocal(pattern string, handler http.Handler) {
+	k.mux.Handle(pattern, handler)
+}
+
 func (k *KraWeb) HandleTSOnly(pattern string, handler http.Handler) {
 	k.tsmux.Handle(pattern, handler)
 }
@@ -251,7 +292,7 @@ func (k *KraWeb) ListenAndServe(ctx context.Context) error {
 		}
 
 		tshttpSrv := &http.Server{
-			Handler:      k.tsmux,
+			Handler:      k.tsHandler(localClient),
 			ErrorLog:     k.stdLogger,
 			ReadTimeout:  5 * time.Minute,
 			WriteTimeout: 5 * time.Minute,
@@ -340,4 +381,55 @@ func firstLabel(s string) string {
 	s, _, _ = strings.Cut(s, ".")
 
 	return s
+}
+
+type statusSource interface {
+	StatusWithoutPeers(ctx context.Context) (*ipnstate.Status, error)
+}
+
+// registerStatsviz mounts statsviz on the tailnet mux, behind tsweb.Protected
+// under WithTailnetHostCheck.
+func (k *KraWeb) registerStatsviz() error {
+	if !k.hostCheck {
+		return statsviz.Register(k.tsmux)
+	}
+
+	sv := http.NewServeMux()
+	if err := statsviz.Register(sv); err != nil {
+		return err
+	}
+
+	k.tsmux.Handle("/debug/statsviz/", tsweb.Protected(sv))
+
+	return nil
+}
+
+// tsHandler is what the tailnet listener serves.
+func (k *KraWeb) tsHandler(src statusSource) http.Handler {
+	if !k.hostCheck {
+		return k.tsmux
+	}
+
+	return ownHostOnly(src, k.logger, k.tsmux)
+}
+
+// ownHostOnly asks the node for its names on every request, so a renamed node
+// or a new address is honoured without a restart.
+func ownHostOnly(src statusSource, log *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		st, err := src.StatusWithoutPeers(r.Context())
+		if err != nil {
+			log.ErrorContext(r.Context(), "tailnet host check: own status", slog.Any("error", err))
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+
+			return
+		}
+
+		if !tsauth.OwnHost(tsauth.RequestHost(r), st) {
+			http.Error(w, http.StatusText(http.StatusMisdirectedRequest), http.StatusMisdirectedRequest)
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
 }
