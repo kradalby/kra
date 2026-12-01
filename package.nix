@@ -12,7 +12,7 @@ buildGoModule {
       ./data/salary.yaml
     ];
   };
-  vendorHash = "sha256-GYCAUM3+j72swkJSihiHDFz8T93OqvxyWvyahetL32U=";
+  vendorHash = "sha256-OouRgzbkOBEMvP/70EOXA931rq6EPrfG6/OmDVrS+y4=";
   meta = {
     description = "kradalby's webpage";
     mainProgram = "krapage";
