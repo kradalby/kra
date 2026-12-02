@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"slices"
-	"strings"
 	"syscall"
 	"time"
 
@@ -117,26 +115,28 @@ func main() {
 	}
 
 	store := render.New(time.Now)
-	pages := map[string]func() (*elem.Element, error){
-		"/":       html.Home,
-		"/about":  html.About,
-		"/salary": html.Salary,
+	// One list feeds the routes, sitemap.xml and llms.txt, so none can miss a page.
+	pages := []struct {
+		seo.Page
+		build func() (*elem.Element, error)
+	}{
+		{seo.Page{Path: "/", Title: "Home", Note: "who Kristoffer is, with profile links"}, html.Home},
+		{seo.Page{Path: "/about", Title: "About me", Note: "background, work and public talks"}, html.About},
+		{seo.Page{Path: "/salary", Title: "Salary transparency", Note: "salary history, for pay transparency"}, html.Salary},
 	}
 
-	var sitemapPages []seo.Page
 	k.Handle("/", notFound(store, slogger))
 
-	for path, build := range pages {
-		pattern := path
-		if path == "/" {
+	sitemapPages := make([]seo.Page, len(pages))
+	for i, p := range pages {
+		pattern := p.Path
+		if p.Path == "/" {
 			pattern = "/{$}" // "/" alone would match every path
 		}
 
-		k.Handle(pattern, page(store, slogger, path, build))
-		sitemapPages = append(sitemapPages, seo.Page{Path: path})
+		k.Handle(pattern, page(store, slogger, p.Path, p.build))
+		sitemapPages[i] = p.Page
 	}
-
-	slices.SortFunc(sitemapPages, func(a, b seo.Page) int { return strings.Compare(a.Path, b.Path) })
 
 	sitemap, err := seo.Sitemap(html.SiteURL, sitemapPages)
 	if err != nil {
@@ -148,6 +148,12 @@ func main() {
 	k.HandleFunc("/robots.txt", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write([]byte(robots))
+	})
+	llms := html.LLMs(sitemapPages)
+
+	k.HandleFunc("/llms.txt", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte(llms))
 	})
 	k.HandleFunc("/sitemap.xml", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/xml; charset=utf-8")

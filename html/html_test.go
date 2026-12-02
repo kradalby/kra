@@ -178,3 +178,10 @@ func TestSvgIcon(t *testing.T) {
 		})
 	}
 }
+
+func TestLLMs(t *testing.T) {
+	got := LLMs([]seo.Page{{Path: "/about", Title: "About me", Note: "background"}})
+
+	require.Contains(t, got, "# Kristoffer Dalby\n")
+	require.Contains(t, got, "- [About me](https://kradalby.no/about): background\n")
+}
