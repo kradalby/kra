@@ -1,6 +1,7 @@
 package seo
 
 import (
+	"cmp"
 	"net/url"
 	"strings"
 )
@@ -11,7 +12,10 @@ type Site struct {
 	// Summary is the one paragraph an assistant quotes; keep it factual.
 	Summary string
 	// Facts are plain lines under the summary: address, phone, opening days.
-	Facts    []string
+	Facts []string
+	// Body is free Markdown after the facts: anything an assistant should
+	// know that is not a list. No headings; those are Sections.
+	Body     string
 	Sections []Section
 }
 
@@ -33,6 +37,18 @@ type Item struct {
 	Note string
 }
 
+// PageItems lists the sitemap's pages for a Section, so llms.txt names every
+// indexable page from the same list as sitemap.xml. A page without a Title
+// is listed by its path.
+func PageItems(pages []Page) []Item {
+	items := make([]Item, len(pages))
+	for i, p := range pages {
+		items[i] = Item{Text: cmp.Or(p.Title, p.Path), Path: p.Path, Note: p.Note}
+	}
+
+	return items
+}
+
 // LLMs is /llms.txt (llmstxt.org): the site in a few lines of Markdown for AI
 // assistants. Serve it as text/plain; charset=utf-8. Text is written as
 // given, so it may hold Markdown and must not hold a line break.
@@ -51,6 +67,10 @@ func LLMs(baseURL string, s Site) string {
 		for _, f := range s.Facts {
 			b.WriteString("- " + f + "\n")
 		}
+	}
+
+	if s.Body != "" {
+		b.WriteString("\n" + strings.TrimSpace(s.Body) + "\n")
 	}
 
 	for _, sec := range s.Sections {
