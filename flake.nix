@@ -29,7 +29,11 @@
         pname = "krapage";
         inherit (callApp pkgs) vendorHash;
         goSource = inputs.go;
-        embedDirs = [ ./data ];
+        embedDirs = [
+          ./data
+          ./htmxjs
+          ./htmxsse
+        ];
         package = callApp pkgs;
       };
     in

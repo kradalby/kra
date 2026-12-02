@@ -10,6 +10,8 @@ buildGoModule {
       ./go.sum
       (lib.fileset.fileFilter (f: f.hasExt "go") ./.)
       ./data/salary.yaml
+      ./htmxjs/htmx.min.js
+      ./htmxsse/hx-sse.min.js
       # Golden files: the build runs the tests.
       ./html/testdata
       ./seo/testdata
