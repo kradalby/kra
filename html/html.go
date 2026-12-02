@@ -438,3 +438,26 @@ func NotFound() (*elem.Element, error) {
 		elem.P(nil, elem.Text("This page does not exist. "), Alink("/", "Go home"), elem.Text(".")),
 	)
 }
+
+// LLMs is /llms.txt; pages are the sitemap's, so both name the same pages.
+func LLMs(pages []seo.Page) string {
+	return seo.LLMs(SiteURL, seo.Site{
+		Name:    "Kristoffer Dalby",
+		Summary: "Personal site of Kristoffer Dalby, software engineer at Tailscale and maintainer of Headscale, an open source, self-hosted implementation of the Tailscale control server.",
+		Facts: []string{
+			"From Norway, lives in Leiden, The Netherlands",
+			"Member of Technical Staff at Tailscale",
+			"Master in Informatics from the Norwegian University of Science and Technology (NTNU)",
+			"Former Young Graduate Trainee at the European Space Agency",
+		},
+		Sections: []seo.Section{
+			{Title: "Pages", Items: seo.PageItems(pages)},
+			{Title: "Elsewhere", Items: []seo.Item{
+				{Text: "GitHub", Path: "https://github.com/kradalby"},
+				{Text: "Headscale", Path: "https://github.com/juanfont/headscale"},
+				{Text: "LinkedIn", Path: "https://linkedin.com/in/kradalby"},
+				{Text: "Resume", Path: "https://resume.kradalby.no"},
+			}},
+		},
+	})
+}
