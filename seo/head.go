@@ -1,6 +1,6 @@
 // Package seo is what a public page tells search engines and link previews:
-// the head tags, robots.txt and sitemap.xml. Site policy (which pages, which
-// schema.org nodes) stays with the caller.
+// the head tags, robots.txt and sitemap.xml, and llms.txt for AI assistants.
+// Site policy (which pages, which schema.org nodes) stays with the caller.
 package seo
 
 import (
