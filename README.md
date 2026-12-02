@@ -11,4 +11,5 @@ small web services faster for my setup.
 - `kra/assets` - embedded files served under one prefix with content-hashed URLs
 - `kra/tsauth` - Tailscale app-capability gate for tailnet-only admin pages
 - `kra/htmx` - typed htmx 4 attributes and request helpers
+- `kra/htmxjs`, `kra/htmxsse` - the htmx script and its SSE extension, embedded; import only what a page loads
 - `kra/seo` - head tags, JSON-LD, robots.txt, sitemap.xml and llms.txt for public pages
