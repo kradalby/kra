@@ -10,6 +10,9 @@ import (
 type Page struct {
 	// Path is rooted and already URL-escaped, e.g. "/quiz/12".
 	Path string
+	// Title and Note are for llms.txt (PageItems); the sitemap has no use
+	// for them.
+	Title, Note string
 	// LastMod is zero when unknown, which leaves lastmod out rather than
 	// claim a date search engines would learn not to trust.
 	LastMod time.Time
