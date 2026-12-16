@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/arl/statsviz"
@@ -385,6 +386,14 @@ func (k *KraWeb) TailscaleLocalClient() *tailscale.LocalClient { //nolint:static
 func (k *KraWeb) ListenAndServe(ctx context.Context) error {
 	logger := k.logger
 
+	// Every return cancels, then waits out the shutdowns, so in-flight
+	// requests finish before the caller can exit.
+	var shutdowns sync.WaitGroup
+	defer shutdowns.Wait()
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	if k.enableTS {
 		if err := k.tsSrv.Start(); err != nil {
 			return err
@@ -404,7 +413,7 @@ func (k *KraWeb) ListenAndServe(ctx context.Context) error {
 			Addr:         ":80",
 		}
 
-		go func() {
+		shutdowns.Go(func() {
 			<-ctx.Done()
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -414,7 +423,7 @@ func (k *KraWeb) ListenAndServe(ctx context.Context) error {
 			if err := k.tsSrv.Close(); err != nil {
 				logger.Warn("tailscale server shutdown error", slog.Any("error", err))
 			}
-		}()
+		})
 
 		// Starting HTTPS server
 		go func() {
@@ -465,14 +474,14 @@ func (k *KraWeb) ListenAndServe(ctx context.Context) error {
 
 	logger.Info("Serving local HTTP", slog.String("addr", k.localAddr))
 
-	go func() {
+	shutdowns.Go(func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Warn("local http shutdown error", slog.Any("error", err))
 		}
-	}()
+	})
 
 	if err := httpSrv.Serve(localListen); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
