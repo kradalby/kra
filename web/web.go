@@ -50,6 +50,8 @@ type KraWeb struct {
 	noOps bool
 	// hostCheck refuses tailnet requests whose Host is not this node.
 	hostCheck bool
+	// localWrap and tsWrap wrap all a listener serves; nil leaves it bare.
+	localWrap, tsWrap func(http.Handler) http.Handler
 
 	mux   *http.ServeMux
 	tsmux *http.ServeMux
@@ -116,6 +118,22 @@ func WithoutOpsHandlers() Option {
 func WithTailnetHostCheck() Option {
 	return func(kw *KraWeb) {
 		kw.hostCheck = true
+	}
+}
+
+// WithLocalMiddleware wraps everything the local listener serves, the mux's
+// own answers (404, 405, the redirect for an unclean path) included.
+func WithLocalMiddleware(mw func(http.Handler) http.Handler) Option {
+	return func(kw *KraWeb) {
+		kw.localWrap = mw
+	}
+}
+
+// WithTailnetMiddleware wraps everything the tailnet listener serves: the
+// mux's own answers and the refusals of the host check and the ops gate too.
+func WithTailnetMiddleware(mw func(http.Handler) http.Handler) Option {
+	return func(kw *KraWeb) {
+		kw.tsWrap = mw
 	}
 }
 
@@ -433,7 +451,7 @@ func (k *KraWeb) ListenAndServe(ctx context.Context) error {
 	}
 
 	httpSrv := &http.Server{
-		Handler:      k.mux,
+		Handler:      k.localHandler(),
 		ErrorLog:     k.stdLogger,
 		ReadTimeout:  5 * time.Minute,
 		WriteTimeout: 5 * time.Minute,
@@ -473,6 +491,19 @@ type statusSource interface {
 	StatusWithoutPeers(ctx context.Context) (*ipnstate.Status, error)
 }
 
+// localHandler is what the local listener serves.
+func (k *KraWeb) localHandler() http.Handler {
+	return wrap(k.localWrap, k.mux)
+}
+
+func wrap(mw func(http.Handler) http.Handler, h http.Handler) http.Handler {
+	if mw == nil {
+		return h
+	}
+
+	return mw(h)
+}
+
 // tsHandler is what the tailnet listener serves.
 func (k *KraWeb) tsHandler(src statusSource) http.Handler {
 	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -488,11 +519,11 @@ func (k *KraWeb) tsHandler(src statusSource) http.Handler {
 		}
 	})
 
-	if !k.hostCheck {
-		return h
+	if k.hostCheck {
+		h = ownHostOnly(src, k.logger, h)
 	}
 
-	return ownHostOnly(src, k.logger, h)
+	return wrap(k.tsWrap, h)
 }
 
 // ownHostOnly asks the node for its names on every request, so a renamed node
