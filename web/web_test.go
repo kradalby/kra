@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -13,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
@@ -557,5 +560,76 @@ func TestOpsNeedTheOpsCap(t *testing.T) {
 				t.Errorf("status = %d, want %d", rec.Code, tt.want)
 			}
 		})
+	}
+}
+
+func noindex(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Robots-Tag", "noindex")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// The mux answers these itself, before any handler a service registers.
+var muxAnswers = []struct {
+	path string
+	want int
+}{
+	{"/lokaler//", http.StatusTemporaryRedirect},
+	{"/unknown", http.StatusNotFound},
+}
+
+func TestLocalMiddlewareWrapsMuxAnswers(t *testing.T) {
+	// ListenAndServe hides its listener, so reserve a port for it.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := l.Addr().String()
+	require.NoError(t, l.Close())
+
+	k := mustNewServer(t, ServerConfig{LocalAddr: addr}, WithLocalMiddleware(noindex))
+	k.HandleLocal("/lokaler/", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- k.ListenAndServe(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		require.NoError(t, <-done)
+	})
+
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	for _, tt := range muxAnswers {
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			resp, err := client.Get("http://" + addr + tt.path)
+			require.NoError(c, err)
+			_ = resp.Body.Close()
+			assert.Equal(c, tt.want, resp.StatusCode, tt.path)
+			assert.Equal(c, "noindex", resp.Header.Get("X-Robots-Tag"), tt.path)
+		}, 5*time.Second, 10*time.Millisecond)
+	}
+}
+
+func TestTailnetMiddlewareWrapsMuxAnswers(t *testing.T) {
+	k := mustNewServer(t, ServerConfig{Hostname: "quiz", LocalAddr: "localhost:0", EnableTailscale: true},
+		WithTailnetMiddleware(noindex))
+	k.HandleTSOnly("/lokaler/", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+
+	for _, tt := range muxAnswers {
+		rec := httptest.NewRecorder()
+		k.tsHandler(fakeStatus{}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tt.path, nil))
+
+		require.Equal(t, tt.want, rec.Code, tt.path)
+		require.Equal(t, "noindex", rec.Header().Get("X-Robots-Tag"), tt.path)
+	}
+}
+
+func TestMiddlewareOffByDefault(t *testing.T) {
+	k := mustNewServer(t, ServerConfig{Hostname: "quiz", LocalAddr: "localhost:0", EnableTailscale: true})
+
+	for _, h := range []http.Handler{k.localHandler(), k.tsHandler(fakeStatus{})} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/unknown", nil))
+		require.Empty(t, rec.Header().Get("X-Robots-Tag"))
 	}
 }

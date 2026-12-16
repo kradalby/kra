@@ -62,3 +62,8 @@ For a service with a tailnet-only admin:
 - pass `WithoutOpsHandlers()` if not even an ops admin should stop the process
 - pass `WithTailnetHostCheck()`: refuses every tailnet request whose Host is
   not this node (DNS rebinding), not only the ops endpoints
+
+To set a header on every response, the mux's own 404, 405 and path-cleaning
+redirect included, wrap the listener: `WithLocalMiddleware(mw)` and
+`WithTailnetMiddleware(mw)`. The tailnet one sits outside the host check and
+the ops gate, so their refusals carry it too.
