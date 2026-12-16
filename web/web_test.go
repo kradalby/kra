@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"log/slog"
 	"net"
@@ -341,7 +342,7 @@ func TestListenAndServeAfterLocalClient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewServer() error = %v", err)
 	}
-	// Runs before TempDir removal; waits out the async Close in ListenAndServe.
+	// Runs before TempDir removal, in case ListenAndServe fails before it closes tsnet.
 	t.Cleanup(func() { _ = k.tsSrv.Close() })
 
 	if k.TailscaleLocalClient() == nil {
@@ -580,12 +581,7 @@ var muxAnswers = []struct {
 }
 
 func TestLocalMiddlewareWrapsMuxAnswers(t *testing.T) {
-	// ListenAndServe hides its listener, so reserve a port for it.
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := l.Addr().String()
-	require.NoError(t, l.Close())
-
+	addr := freeAddr(t)
 	k := mustNewServer(t, ServerConfig{LocalAddr: addr}, WithLocalMiddleware(noindex))
 	k.HandleLocal("/lokaler/", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 
@@ -632,4 +628,71 @@ func TestMiddlewareOffByDefault(t *testing.T) {
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/unknown", nil))
 		require.Empty(t, rec.Header().Get("X-Robots-Tag"))
 	}
+}
+
+// freeAddr reserves a port for ListenAndServe, which hides its listener.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	require.NoError(t, l.Close())
+
+	return l.Addr().String()
+}
+
+// A request in flight at shutdown must finish before ListenAndServe returns,
+// or the process exits under it.
+func TestListenAndServeDrainsBeforeReturn(t *testing.T) {
+	addr := freeAddr(t)
+	k := mustNewServer(t, ServerConfig{LocalAddr: addr})
+
+	started, release := make(chan struct{}), make(chan struct{})
+	k.HandleLocal("/slow", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		_, _ = w.Write([]byte("done"))
+	}))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- k.ListenAndServe(ctx) }()
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		conn, err := net.Dial("tcp", addr)
+		require.NoError(c, err)
+		_ = conn.Close()
+	}, 5*time.Second, 10*time.Millisecond)
+
+	type result struct {
+		body string
+		err  error
+	}
+	got := make(chan result, 1)
+	go func() {
+		resp, err := http.Get("http://" + addr + "/slow")
+		if err != nil {
+			got <- result{err: err}
+			return
+		}
+		b, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		got <- result{string(b), err}
+	}()
+
+	<-started
+	cancel()
+
+	select {
+	case err := <-done:
+		t.Fatalf("ListenAndServe returned (%v) with a request in flight", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	close(release)
+	require.NoError(t, <-done)
+
+	r := <-got
+	require.NoError(t, r.err)
+	require.Equal(t, "done", r.body)
 }
