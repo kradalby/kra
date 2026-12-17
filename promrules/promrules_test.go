@@ -55,9 +55,11 @@ func TestCheckRejects(t *testing.T) {
 	for name, expr := range map[string]string{
 		"renamed metric": `gone_total{` + Job + `} > 0`,
 		"no job":         `x_total > 0`,
+		// up's own selector is unscoped; oci_usage_up's must not vouch for it.
+		"suffix match": `x_up{` + Job + `} and on() up == 1`,
 	} {
 		r := &recorder{TB: t}
-		Check(r, map[string]bool{"x_total": true}, []Rule{{Alert: "A", Expr: expr}})
+		Check(r, map[string]bool{"x_total": true, "x_up": true}, []Rule{{Alert: "A", Expr: expr}})
 		if len(r.errs) == 0 {
 			t.Errorf("%s: Check accepted %s", name, expr)
 		}

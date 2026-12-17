@@ -168,8 +168,11 @@ func Check(tb testing.TB, declared map[string]bool, rules []Rule) {
 				tb.Errorf("%s queries %q, which the service does not export", r.Alert, m)
 			}
 
-			all := regexp.MustCompile(`\b`+m+`\b`).FindAllString(r.Expr, -1)
-			if len(all) != strings.Count(r.Expr, m+"{"+Job) {
+			// Word-bounded both ways: up must not count oci_usage_up's selectors.
+			all := regexp.MustCompile(`\b` + m + `\b`).FindAllString(r.Expr, -1)
+			scoped := regexp.MustCompile(`\b` + m + `\{` + regexp.QuoteMeta(Job)).FindAllString(r.Expr, -1)
+
+			if len(all) != len(scoped) {
 				tb.Errorf("%s selects %s without %s: %s", r.Alert, m, Job, r.Expr)
 			}
 		}
