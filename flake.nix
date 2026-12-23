@@ -46,6 +46,13 @@
         pkgs = nixpkgs.legacyPackages.${system};
         c = common pkgs;
         krapage = c.package;
+        promrules = {
+          inherit pkgs;
+          root = ./promrules;
+          pname = "promrules";
+          vendorHash = "sha256-vjGhS7nhjXlms1ZsRG6Qy/7ategUIgwiBwk943cz9Lk=";
+          goSource = inputs.go;
+        };
         inherit (kn.goDevTools c) go golangci-lint;
         buildDeps = with pkgs; [
           git
@@ -109,6 +116,10 @@
           );
           golangci-lint = kn.goLint c;
           formatting = kn.goFormat c;
+          # promrules is its own module (only a YAML dependency), so the
+          # root module's checks do not reach it.
+          promrules-gotest = kn.goTest promrules;
+          promrules-golangci-lint = kn.goLint promrules;
         };
 
         # `nix run`
