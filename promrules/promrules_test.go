@@ -32,6 +32,11 @@ func TestRoseIsJobScoped(t *testing.T) {
 	if !strings.Contains(expr, `[60m]`) || !strings.Contains(expr, `< 3600`) {
 		t.Errorf("Rose = %s", expr)
 	}
+	// An instant offset reads a scrape gap as a new series.
+	if !strings.Contains(expr, `unless last_over_time(x_total{`+Job+`}[60m] offset 60m)`) {
+		t.Errorf("Rose judges age at one instant: %s", expr)
+	}
+
 	Check(t, map[string]bool{"x_total": true, "process_start_time_seconds": true},
 		[]Rule{{Alert: "A", Expr: expr}})
 }
