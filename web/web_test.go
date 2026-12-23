@@ -579,6 +579,7 @@ var muxAnswers = []struct {
 }{
 	{http.MethodGet, "/lokaler//", http.StatusTemporaryRedirect},
 	{http.MethodGet, "/unknown", http.StatusNotFound},
+	{http.MethodPost, "/lokaler/", http.StatusMethodNotAllowed},
 }
 
 // startServe serves k on a port of its own. stop ends it, done carries what it
@@ -676,6 +677,60 @@ func TestTailnetMiddlewareWrapsMuxAnswers(t *testing.T) {
 
 		require.Equal(t, tt.want, rec.Code, tt.path)
 		require.Equal(t, "noindex", rec.Result().Header.Get("X-Robots-Tag"), tt.path)
+	}
+}
+
+func TestTailnetMiddlewareWrapsRefusals(t *testing.T) {
+	const stranger = "100.64.0.3:40000"
+
+	self := &ipnstate.Status{
+		Self:         &ipnstate.PeerStatus{DNSName: "quiz.tail1234.ts.net."},
+		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.100")},
+	}
+	k := mustNewServer(t, ServerConfig{Hostname: "quiz", LocalAddr: "localhost:0", EnableTailscale: true},
+		WithTailnetMiddleware(noindex), WithTailnetHostCheck())
+	k.tailnet = fakeTailnet{
+		fakeStatus: fakeStatus{st: self},
+		who:        map[string]*apitype.WhoIsResponse{stranger: opsPeer()},
+	}
+
+	for _, tt := range []struct {
+		name, host, path string
+		want             int
+	}{
+		{"host check", "quiz.evil.example", "/", http.StatusMisdirectedRequest},
+		{"ops gate", "quiz", "/debug/", http.StatusForbidden},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tt.path, nil)
+			req.RemoteAddr = stranger
+			req.Host = tt.host
+			rec := httptest.NewRecorder()
+			k.tsHandler(fakeStatus{st: self}).ServeHTTP(rec, req)
+
+			require.Equal(t, tt.want, rec.Code)
+			require.Equal(t, "noindex", rec.Result().Header.Get("X-Robots-Tag"))
+		})
+	}
+}
+
+// A nil handler makes net/http serve http.DefaultServeMux, pprof included.
+func TestNilMiddlewareResultRefused(t *testing.T) {
+	none := func(http.Handler) http.Handler { return nil }
+
+	for name, opt := range map[string]Option{
+		"local":   WithLocalMiddleware(none),
+		"tailnet": WithTailnetMiddleware(none),
+	} {
+		t.Run(name, func(t *testing.T) {
+			k := mustNewServer(t, ServerConfig{Hostname: "kra-test", LocalAddr: "127.0.0.1:0", AuthKey: "tskey-auth-test", EnableTailscale: true},
+				opt, WithTailscaleStateDir(t.TempDir()), WithControlURL("http://127.0.0.1:1"))
+
+			ctx, cancel := context.WithTimeout(t.Context(), drainTimeout)
+			defer cancel()
+
+			require.ErrorIs(t, k.ListenAndServe(ctx), errNilHandler)
+		})
 	}
 }
 

@@ -68,6 +68,10 @@ type KraWeb struct {
 
 type Option = func(c *KraWeb)
 
+// errNilHandler stops a server that would otherwise fall back to
+// http.DefaultServeMux, where net/http/pprof registers itself ungated.
+var errNilHandler = errors.New("middleware returned a nil handler")
+
 func WithControlURL(url string) Option {
 	return func(kw *KraWeb) {
 		kw.controlURL = url
@@ -122,16 +126,20 @@ func WithTailnetHostCheck() Option {
 	}
 }
 
-// WithLocalMiddleware wraps everything the local listener serves, the mux's
-// own answers (404, 405, the redirect for an unclean path) included.
+// WithLocalMiddleware wraps the local listener's whole handler, the mux's own
+// answers (404, 405, the redirect for an unclean path) included. net/http
+// answers a malformed request and OPTIONS * before any handler runs. A second
+// use replaces the first.
 func WithLocalMiddleware(mw func(http.Handler) http.Handler) Option {
 	return func(kw *KraWeb) {
 		kw.localWrap = mw
 	}
 }
 
-// WithTailnetMiddleware wraps everything the tailnet listener serves: the
-// mux's own answers and the refusals of the host check and the ops gate too.
+// WithTailnetMiddleware is WithLocalMiddleware for the tailnet listener. It
+// also wraps the refusals of the host check and the ops gate, so it runs before
+// them: it sees callers nobody has checked yet, and must not answer or cache
+// gated pages itself.
 func WithTailnetMiddleware(mw func(http.Handler) http.Handler) Option {
 	return func(kw *KraWeb) {
 		kw.tsWrap = mw
@@ -405,11 +413,16 @@ func (k *KraWeb) serve(ctx context.Context, localListen net.Listener) error {
 
 	logger := k.logger
 
+	local := k.localHandler()
+	if local == nil {
+		return fmt.Errorf("local: %w", errNilHandler)
+	}
+
 	// Ends the event streams on every return, not only when the caller stops.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	httpSrv := k.newHTTPServer(ctx, k.localHandler())
+	httpSrv := k.newHTTPServer(ctx, local)
 	servers := []*http.Server{httpSrv}
 
 	var serving sync.WaitGroup
@@ -432,7 +445,12 @@ func (k *KraWeb) serve(ctx context.Context, localListen net.Listener) error {
 			return err
 		}
 
-		tshttpSrv := k.newHTTPServer(ctx, k.tsHandler(localClient))
+		ts := k.tsHandler(localClient)
+		if ts == nil {
+			return fmt.Errorf("tailnet: %w", errNilHandler)
+		}
+
+		tshttpSrv := k.newHTTPServer(ctx, ts)
 		servers = append(servers, tshttpSrv)
 
 		if ts443, err := k.tsSrv.Listen("tcp", ":443"); err != nil {
