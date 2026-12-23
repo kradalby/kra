@@ -177,15 +177,10 @@
                 default = false;
               };
 
-              listenHost = mkOption {
+              listenAddr = mkOption {
                 type = types.str;
-                default = "localhost";
-                description = "Address the public site listens on, for a reverse proxy on another host.";
-              };
-
-              localhostPort = mkOption {
-                type = types.port;
-                default = 56661;
+                default = "localhost:56661";
+                description = "Address the public site listens on, as host:port.";
               };
 
               environmentFile = mkOption {
@@ -202,7 +197,7 @@
                 let
                   args = [
                     "--ts-key-path ${cfg.tailscaleKeyPath}"
-                    "--listen-addr ${cfg.listenHost}:${toString cfg.localhostPort}"
+                    "--listen-addr ${cfg.listenAddr}"
                   ]
                   ++ lib.optionals cfg.verbose [ "--verbose" ];
                 in
