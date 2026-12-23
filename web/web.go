@@ -383,111 +383,147 @@ func (k *KraWeb) TailscaleLocalClient() *tailscale.LocalClient { //nolint:static
 	return localClient
 }
 
+// drainTimeout is how long in-flight requests get to finish at shutdown.
+const drainTimeout = 5 * time.Second
+
+// ListenAndServe serves until ctx is done, then drains. It returns once every
+// in-flight request has finished, or after drainTimeout, when it cuts the rest
+// and logs a warning. Hijacked connections are not waited for. An event stream
+// has no end to wait for, so its request context ends with ctx.
 func (k *KraWeb) ListenAndServe(ctx context.Context) error {
+	localListen, err := net.Listen("tcp", k.localAddr)
+	if err != nil {
+		return err
+	}
+
+	return k.serve(ctx, localListen)
+}
+
+// serve is ListenAndServe on a listener the caller bound; it closes it.
+func (k *KraWeb) serve(ctx context.Context, localListen net.Listener) error {
+	defer func() { _ = localListen.Close() }()
+
 	logger := k.logger
 
-	// Every return cancels, then waits out the shutdowns, so in-flight
-	// requests finish before the caller can exit.
-	var shutdowns sync.WaitGroup
-	defer shutdowns.Wait()
-
+	// Ends the event streams on every return, not only when the caller stops.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	httpSrv := k.newHTTPServer(ctx, k.localHandler())
+	servers := []*http.Server{httpSrv}
+
+	var serving sync.WaitGroup
 
 	if k.enableTS {
 		if err := k.tsSrv.Start(); err != nil {
 			return err
 		}
 
+		// Deferred before the drain, so it runs after it: a local request may
+		// still need the node.
+		defer func() {
+			if err := k.tsSrv.Close(); err != nil {
+				logger.Warn("tailscale server shutdown error", slog.Any("error", err))
+			}
+		}()
+
 		localClient, err := k.tsSrv.LocalClient()
 		if err != nil {
 			return err
 		}
 
-		tshttpSrv := &http.Server{
-			Handler:      k.tsHandler(localClient),
-			ErrorLog:     k.stdLogger,
-			ReadTimeout:  5 * time.Minute,
-			WriteTimeout: 5 * time.Minute,
-			IdleTimeout:  2 * time.Minute,
-			Addr:         ":80",
-		}
+		tshttpSrv := k.newHTTPServer(ctx, k.tsHandler(localClient))
+		servers = append(servers, tshttpSrv)
 
-		shutdowns.Go(func() {
-			<-ctx.Done()
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := tshttpSrv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				logger.Warn("tailscale http shutdown error", slog.Any("error", err))
-			}
-			if err := k.tsSrv.Close(); err != nil {
-				logger.Warn("tailscale server shutdown error", slog.Any("error", err))
-			}
-		})
-
-		// Starting HTTPS server
-		go func() {
-			ts443, err := k.tsSrv.Listen("tcp", ":443")
-			if err != nil {
-				logger.Error("failed to start https server", slog.Any("error", err))
-				return
-			}
-
+		if ts443, err := k.tsSrv.Listen("tcp", ":443"); err != nil {
+			logger.Error("failed to start https server", slog.Any("error", err))
+		} else {
 			ts443 = tls.NewListener(ts443, &tls.Config{
 				GetCertificate: localClient.GetCertificate,
 			})
 
 			logger.Info("Serving https via Tailscale", slog.String("hostname", k.hostname))
 
-			if err := tshttpSrv.Serve(ts443); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				logger.Error("failed to start https server in Tailscale", slog.Any("error", err))
-			}
-		}()
+			serving.Go(func() {
+				if err := tshttpSrv.Serve(ts443); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					logger.Error("failed to start https server in Tailscale", slog.Any("error", err))
+				}
+			})
+		}
 
-		go func() {
-			ts80, err := k.tsSrv.Listen("tcp", ":80")
-			if err != nil {
-				logger.Error("failed to start http server", slog.Any("error", err))
-				return
-			}
-
+		if ts80, err := k.tsSrv.Listen("tcp", ":80"); err != nil {
+			logger.Error("failed to start http server", slog.Any("error", err))
+		} else {
 			logger.Info("Serving http via Tailscale", slog.String("hostname", k.hostname))
 
-			if err := tshttpSrv.Serve(ts80); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				logger.Error("failed to start http server in Tailscale", slog.Any("error", err))
-			}
-		}()
+			serving.Go(func() {
+				if err := tshttpSrv.Serve(ts80); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					logger.Error("failed to start http server in Tailscale", slog.Any("error", err))
+				}
+			})
+		}
 	}
 
-	httpSrv := &http.Server{
-		Handler:      k.localHandler(),
+	logger.Info("Serving local HTTP", slog.String("addr", k.localAddr))
+
+	localErr := make(chan error, 1)
+
+	go func() { localErr <- httpSrv.Serve(localListen) }()
+
+	var serveErr error
+
+	select {
+	case <-ctx.Done():
+	case serveErr = <-localErr:
+	}
+
+	cancel()
+
+	for _, srv := range servers {
+		serving.Go(func() { drain(srv, logger) })
+	}
+
+	serving.Wait()
+
+	return serveErr
+}
+
+func (k *KraWeb) newHTTPServer(stop context.Context, h http.Handler) *http.Server {
+	return &http.Server{
+		Handler:      endStreams(stop, h),
 		ErrorLog:     k.stdLogger,
 		ReadTimeout:  5 * time.Minute,
 		WriteTimeout: 5 * time.Minute,
 		IdleTimeout:  2 * time.Minute,
 	}
+}
 
-	localListen, err := net.Listen("tcp", k.localAddr)
-	if err != nil {
-		return err
-	}
+// endStreams ends an event stream's request context when stop is done. Every
+// other request keeps its own, so it can finish during the drain.
+func endStreams(stop context.Context, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Exactly what a browser's EventSource sends.
+		if r.Header.Get("Accept") == "text/event-stream" {
+			ctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			defer context.AfterFunc(stop, cancel)()
 
-	logger.Info("Serving local HTTP", slog.String("addr", k.localAddr))
-
-	shutdowns.Go(func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := httpSrv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Warn("local http shutdown error", slog.Any("error", err))
+			r = r.WithContext(ctx)
 		}
+
+		next.ServeHTTP(w, r)
 	})
+}
 
-	if err := httpSrv.Serve(localListen); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
+func drain(srv *http.Server, logger *slog.Logger) {
+	ctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+	defer cancel()
+
+	if err := srv.Shutdown(ctx); err != nil {
+		logger.Warn("http shutdown error, closing what is left", slog.Any("error", err))
+
+		_ = srv.Close()
 	}
-
-	return nil
 }
 
 func firstLabel(s string) string {

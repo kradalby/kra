@@ -67,3 +67,10 @@ To set a header on every response, the mux's own 404, 405 and path-cleaning
 redirect included, wrap the listener: `WithLocalMiddleware(mw)` and
 `WithTailnetMiddleware(mw)`. The tailnet one sits outside the host check and
 the ops gate, so their refusals carry it too.
+
+## Shutdown
+
+When its context ends, `ListenAndServe` stops accepting, gives in-flight
+requests five seconds to finish, cuts the rest and returns. An event stream
+(`Accept: text/event-stream`) sees its request context end at once, so return
+from the handler on `r.Context().Done()`.
