@@ -212,17 +212,17 @@ func Charted(tb testing.TB, exprs []string, rules []Rule) {
 	}
 }
 
-// Rose is true when counter went up within window. increase() misses a
-// series born at 1 (a failure before the first scrape) and a restart that
-// lands on 1 again, so a series or process younger than the window counts
-// when above 0. Age is judged over a whole window, not one instant, so a
-// scrape gap shorter than window does not make an old series look new.
-// counter carries its own selector, including Job.
+// Rose is true when counter went up within window. increase() cannot see a
+// failure before a process's first scrape, whether the series is new or
+// follows the old process's 1, so a process younger than the window counts
+// when above 0. The process's age decides, not the series': a failed scrape
+// of a running process ends its series too. So counter must be exported at 0
+// from the start, or its first rise goes unseen. It carries its own selector,
+// including Job.
 func Rose(counter string, window time.Duration) string {
 	w := strconv.Itoa(int(window.Minutes())) + "m"
 
 	return `increase(` + counter + `[` + w + `]) > 0 or (` +
-		counter + ` > 0 unless last_over_time(` + counter + `[` + w + `] offset ` + w + `)) or (` +
 		counter + ` > 0 and on(job, instance) time() - process_start_time_seconds{` + Job + `} < ` +
 		strconv.Itoa(int(window.Seconds())) + `)`
 }
