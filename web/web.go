@@ -396,8 +396,9 @@ const drainTimeout = 5 * time.Second
 
 // ListenAndServe serves until ctx is done, then drains: in-flight requests get
 // drainTimeout to finish. After that it closes their connections, cancels their
-// contexts and logs a warning. It neither waits for nor closes a hijacked
-// connection. The tailnet node is closed last, on every return, so call it once.
+// contexts and logs a warning. The tailnet node is closed last, on every return,
+// so call it once. The drain skips hijacked connections: their contexts end too,
+// and closing the node ends the tailnet ones.
 //
 // ctx does not reach the requests, or stopping would cancel the ones that are
 // finishing. A handler that never finishes, such as an event stream, must watch

@@ -74,8 +74,9 @@ it must not answer or cache gated pages itself.
 
 When its context ends, `ListenAndServe` stops accepting and gives in-flight
 requests five seconds to finish. It then closes the connections that are left,
-cancels their request contexts, closes the tailnet node and returns. It neither
-waits for nor closes a hijacked connection. A server is not reusable after that.
+cancels their request contexts, closes the tailnet node and returns. A
+server is not reusable after that. The drain skips hijacked connections: their
+contexts end too, and closing the node ends the tailnet ones.
 
 Request contexts do not end when the stop begins, so ordinary requests can
 finish. An event stream never finishes by itself: its handler must also return
