@@ -65,8 +65,8 @@ For a service with a tailnet-only admin:
 
 To set a header on every response a handler gives, the mux's own 404, 405 and
 path-cleaning redirect included, wrap the listener: `WithLocalMiddleware(mw)`
-and `WithTailnetMiddleware(mw)`. Only what `net/http` answers before any
-handler runs (a malformed request, `OPTIONS *`) goes without. The tailnet one
+and `WithTailnetMiddleware(mw)`. Only what `net/http` sends by itself (a
+malformed request, `OPTIONS *`, `100 Continue`) goes without. The tailnet one
 sits outside the host check and the ops gate, so their refusals carry it too;
 it must not answer or cache gated pages itself.
 
@@ -74,7 +74,8 @@ it must not answer or cache gated pages itself.
 
 When its context ends, `ListenAndServe` stops accepting and gives in-flight
 requests five seconds to finish. It then closes the connections that are left,
-cancels their request contexts, closes the tailnet node and returns.
+cancels their request contexts, closes the tailnet node and returns. It neither
+waits for nor closes a hijacked connection. A server is not reusable after that.
 
 Request contexts do not end when the stop begins, so ordinary requests can
 finish. An event stream never finishes by itself: its handler must also return

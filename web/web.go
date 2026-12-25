@@ -127,9 +127,9 @@ func WithTailnetHostCheck() Option {
 }
 
 // WithLocalMiddleware wraps the local listener's whole handler, the mux's own
-// answers (404, 405, the redirect for an unclean path) included. net/http
-// answers a malformed request and OPTIONS * before any handler runs. A second
-// use replaces the first.
+// answers (404, 405, the redirect for an unclean path) included. What
+// net/http sends by itself (a malformed request, OPTIONS *, 100 Continue) goes
+// without. A second use replaces the first.
 func WithLocalMiddleware(mw func(http.Handler) http.Handler) Option {
 	return func(kw *KraWeb) {
 		kw.localWrap = mw
@@ -395,47 +395,47 @@ func (k *KraWeb) TailscaleLocalClient() *tailscale.LocalClient { //nolint:static
 const drainTimeout = 5 * time.Second
 
 // ListenAndServe serves until ctx is done, then drains: in-flight requests get
-// drainTimeout to finish. After that it logs a warning, closes their
-// connections and cancels their contexts. Hijacked connections are left alone.
-// The tailnet node is closed last, on every return.
+// drainTimeout to finish. After that it closes their connections, cancels their
+// contexts and logs a warning. It neither waits for nor closes a hijacked
+// connection. The tailnet node is closed last, on every return, so call it once.
 //
 // ctx does not reach the requests, or stopping would cancel the ones that are
 // finishing. A handler that never finishes, such as an event stream, must watch
 // ctx itself or it holds the stop for all of drainTimeout.
 func (k *KraWeb) ListenAndServe(ctx context.Context) error {
-	localListen, err := net.Listen("tcp", k.localAddr)
-	if err != nil {
-		// TailscaleLocalClient may have started the node already.
-		k.closeTailnet()
-
-		return err
-	}
-
-	return k.serve(ctx, localListen)
+	return k.serve(ctx, func() (net.Listener, error) { return net.Listen("tcp", k.localAddr) })
 }
 
-func (k *KraWeb) closeTailnet() {
-	if k.tsSrv == nil {
-		return
-	}
-
-	if err := k.tsSrv.Close(); err != nil {
-		k.logger.Warn("tailscale server shutdown error", slog.Any("error", err))
-	}
-}
-
-// serve is ListenAndServe on a listener the caller bound; it closes it.
-func (k *KraWeb) serve(ctx context.Context, localListen net.Listener) error {
-	// Last to run: a request being drained may still need the node.
-	defer k.closeTailnet()
-	defer func() { _ = localListen.Close() }()
-
+func (k *KraWeb) serve(ctx context.Context, listenLocal func() (net.Listener, error)) error {
 	logger := k.logger
+
+	if k.enableTS {
+		// tsnet forbids Close before Start, and TailscaleLocalClient may have
+		// started the node already: start first, so every return can close it.
+		err := k.tsSrv.Start()
+
+		// Last to run: a request being drained may still need the node.
+		defer func() {
+			if err := k.tsSrv.Close(); err != nil {
+				logger.Warn("tailscale server shutdown error", slog.Any("error", err))
+			}
+		}()
+
+		if err != nil {
+			return err
+		}
+	}
 
 	local := k.localHandler()
 	if local == nil {
 		return fmt.Errorf("local: %w", errNilHandler)
 	}
+
+	localListen, err := listenLocal()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = localListen.Close() }()
 
 	// Closing a connection does not cancel a request whose body is unread.
 	requests, cutRequests := context.WithCancel(context.Background())
@@ -450,10 +450,6 @@ func (k *KraWeb) serve(ctx context.Context, localListen net.Listener) error {
 		ts := k.tsHandler(k.tailnet)
 		if ts == nil {
 			return fmt.Errorf("tailnet: %w", errNilHandler)
-		}
-
-		if err := k.tsSrv.Start(); err != nil {
-			return err
 		}
 
 		localClient, err := k.tsSrv.LocalClient()
@@ -531,9 +527,9 @@ func drain(srv *http.Server, logger *slog.Logger) {
 	defer cancel()
 
 	if err := srv.Shutdown(ctx); err != nil {
-		logger.Warn("http shutdown error, closing what is left", slog.Any("error", err))
-
 		_ = srv.Close()
+
+		logger.Warn("http shutdown error, closed what was left", slog.Any("error", err))
 	}
 }
 

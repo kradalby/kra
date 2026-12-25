@@ -591,10 +591,15 @@ func startServe(t testing.TB, k *KraWeb) (url string, stop context.CancelFunc, d
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
 
-	ch := make(chan error, 1)
-	go func() { ch <- k.serve(ctx, l) }()
+	ch, ended := make(chan error, 1), make(chan struct{})
+	go func() {
+		defer close(ended)
+		ch <- k.serve(ctx, func() (net.Listener, error) { return l, nil })
+	}()
+
+	// Joined, so a failing test does not remove the state directory under tsnet.
+	t.Cleanup(func() { cancel(); <-ended })
 
 	return "http://" + l.Addr().String(), cancel, ch
 }
@@ -612,6 +617,11 @@ func recv[T any](t testing.TB, ch <-chan T, what string) T {
 	}
 }
 
+var testClient = &http.Client{
+	Timeout:       2 * drainTimeout,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
 type result struct {
 	body string
 	err  error
@@ -627,7 +637,7 @@ func do(method, url string, body io.Reader) <-chan result {
 			return
 		}
 
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := testClient.Do(req)
 		if err != nil {
 			ch <- result{err: err}
 			return
@@ -646,13 +656,12 @@ func TestLocalMiddlewareWrapsMuxAnswers(t *testing.T) {
 	k.HandleLocal("GET /lokaler/", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 
 	url, stop, done := startServe(t, k)
-	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 	for _, tt := range muxAnswers {
 		req, err := http.NewRequest(tt.method, url+tt.path, nil)
 		require.NoError(t, err)
 
-		resp, err := client.Do(req)
+		resp, err := testClient.Do(req)
 		require.NoError(t, err)
 		require.NoError(t, resp.Body.Close())
 
@@ -751,7 +760,10 @@ func TestFailedStartClosesNode(t *testing.T) {
 				append(tt.opts, WithTailscaleStateDir(t.TempDir()), WithControlURL("http://127.0.0.1:1"))...)
 			require.NotNil(t, k.TailscaleLocalClient())
 
-			require.Error(t, k.ListenAndServe(t.Context()))
+			ctx, cancel := context.WithTimeout(t.Context(), drainTimeout)
+			defer cancel()
+
+			require.Error(t, k.ListenAndServe(ctx))
 			require.ErrorIs(t, k.tsSrv.Close(), net.ErrClosed)
 		})
 	}
