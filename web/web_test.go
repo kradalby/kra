@@ -584,7 +584,7 @@ var muxAnswers = []struct {
 
 // startServe serves k on a port of its own. stop ends it, done carries what it
 // returned.
-func startServe(t *testing.T, k *KraWeb) (url string, stop context.CancelFunc, done <-chan error) {
+func startServe(t testing.TB, k *KraWeb) (url string, stop context.CancelFunc, done <-chan error) {
 	t.Helper()
 
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -600,7 +600,7 @@ func startServe(t *testing.T, k *KraWeb) (url string, stop context.CancelFunc, d
 }
 
 // recv fails the test instead of hanging it.
-func recv[T any](t *testing.T, ch <-chan T, what string) T {
+func recv[T any](t testing.TB, ch <-chan T, what string) T {
 	t.Helper()
 
 	select {
@@ -617,17 +617,15 @@ type result struct {
 	err  error
 }
 
-func get(url, accept string) <-chan result {
+func do(method, url string, body io.Reader) <-chan result {
 	ch := make(chan result, 1)
 
 	go func() {
-		req, err := http.NewRequest(http.MethodGet, url, nil)
+		req, err := http.NewRequest(method, url, body)
 		if err != nil {
 			ch <- result{err: err}
 			return
 		}
-
-		req.Header.Set("Accept", accept)
 
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -734,6 +732,31 @@ func TestNilMiddlewareResultRefused(t *testing.T) {
 	}
 }
 
+// The caller may have started the node through TailscaleLocalClient, so a failed
+// start must close it too.
+func TestFailedStartClosesNode(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = taken.Close() })
+
+	for _, tt := range []struct {
+		name, addr string
+		opts       []Option
+	}{
+		{"port taken", taken.Addr().String(), nil},
+		{"nil handler", "127.0.0.1:0", []Option{WithLocalMiddleware(func(http.Handler) http.Handler { return nil })}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			k := mustNewServer(t, ServerConfig{Hostname: "kra-test", LocalAddr: tt.addr, AuthKey: "tskey-auth-test", EnableTailscale: true},
+				append(tt.opts, WithTailscaleStateDir(t.TempDir()), WithControlURL("http://127.0.0.1:1"))...)
+			require.NotNil(t, k.TailscaleLocalClient())
+
+			require.Error(t, k.ListenAndServe(t.Context()))
+			require.ErrorIs(t, k.tsSrv.Close(), net.ErrClosed)
+		})
+	}
+}
+
 // A request in flight at shutdown must finish before serve returns, or the
 // process exits under it. It may need the node until then.
 func TestServeDrainsBeforeReturn(t *testing.T) {
@@ -757,15 +780,8 @@ func TestServeDrainsBeforeReturn(t *testing.T) {
 	}))
 
 	url, stop, done := startServe(t, k)
-	got := get(url+"/slow", "")
-
-	select {
-	case <-started:
-	case r := <-got:
-		t.Fatalf("request ended before its handler ran: %+v", r)
-	case err := <-done:
-		t.Fatalf("serve returned early: %v", err)
-	}
+	got := do(http.MethodGet, url+"/slow", nil)
+	recv(t, started, "the handler to start")
 
 	stop()
 
@@ -777,7 +793,7 @@ func TestServeDrainsBeforeReturn(t *testing.T) {
 		}
 
 		return err != nil
-	}, drainTimeout, 5*time.Millisecond)
+	}, time.Second, 5*time.Millisecond)
 
 	select {
 	case err := <-done:
@@ -791,39 +807,38 @@ func TestServeDrainsBeforeReturn(t *testing.T) {
 	require.NoError(t, recv(t, done, "serve to return"))
 }
 
-func TestServeStop(t *testing.T) {
+// A request that outlives the drain loses its connection and its context.
+func TestServeCutsAfterDrain(t *testing.T) {
 	for _, tt := range []struct {
-		name, accept string
-		cut          bool
+		name, method string
+		body         io.Reader
 	}{
-		{"event stream ends at once", "text/event-stream", false},
-		{"anything else is cut after the drain", "", true},
+		{"get", http.MethodGet, nil},
+		// net/http does not notice a closed connection while a body is unread.
+		{"unread body", http.MethodPost, strings.NewReader("unread")},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
 			k := mustNewServer(t, ServerConfig{LocalAddr: "127.0.0.1:0"})
-			started := make(chan struct{})
+			started, ended := make(chan struct{}), make(chan struct{})
 			k.HandleLocal("/open", http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 				close(started)
 				<-r.Context().Done()
+				close(ended)
 			}))
 
 			url, stop, done := startServe(t, k)
-			got := get(url+"/open", tt.accept)
+			got := do(tt.method, url+"/open", tt.body)
 			recv(t, started, "the handler to start")
 
 			begin := time.Now()
 			stop()
 			require.NoError(t, recv(t, done, "serve to return"))
+			require.GreaterOrEqual(t, time.Since(begin), drainTimeout)
 
-			if tt.cut {
-				require.GreaterOrEqual(t, time.Since(begin), drainTimeout)
-				require.Error(t, recv(t, got, "the cut answer").err)
-			} else {
-				require.Less(t, time.Since(begin), drainTimeout)
-				require.NoError(t, recv(t, got, "the stream to end").err)
-			}
+			recv(t, ended, "the request context to end")
+			require.Error(t, recv(t, got, "the cut answer").err)
 		})
 	}
 }

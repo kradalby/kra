@@ -394,21 +394,40 @@ func (k *KraWeb) TailscaleLocalClient() *tailscale.LocalClient { //nolint:static
 // drainTimeout is how long in-flight requests get to finish at shutdown.
 const drainTimeout = 5 * time.Second
 
-// ListenAndServe serves until ctx is done, then drains. It returns once every
-// in-flight request has finished, or after drainTimeout, when it cuts the rest
-// and logs a warning. Hijacked connections are not waited for. An event stream
-// has no end to wait for, so its request context ends with ctx.
+// ListenAndServe serves until ctx is done, then drains: in-flight requests get
+// drainTimeout to finish. After that it logs a warning, closes their
+// connections and cancels their contexts. Hijacked connections are left alone.
+// The tailnet node is closed last, on every return.
+//
+// ctx does not reach the requests, or stopping would cancel the ones that are
+// finishing. A handler that never finishes, such as an event stream, must watch
+// ctx itself or it holds the stop for all of drainTimeout.
 func (k *KraWeb) ListenAndServe(ctx context.Context) error {
 	localListen, err := net.Listen("tcp", k.localAddr)
 	if err != nil {
+		// TailscaleLocalClient may have started the node already.
+		k.closeTailnet()
+
 		return err
 	}
 
 	return k.serve(ctx, localListen)
 }
 
+func (k *KraWeb) closeTailnet() {
+	if k.tsSrv == nil {
+		return
+	}
+
+	if err := k.tsSrv.Close(); err != nil {
+		k.logger.Warn("tailscale server shutdown error", slog.Any("error", err))
+	}
+}
+
 // serve is ListenAndServe on a listener the caller bound; it closes it.
 func (k *KraWeb) serve(ctx context.Context, localListen net.Listener) error {
+	// Last to run: a request being drained may still need the node.
+	defer k.closeTailnet()
 	defer func() { _ = localListen.Close() }()
 
 	logger := k.logger
@@ -418,39 +437,31 @@ func (k *KraWeb) serve(ctx context.Context, localListen net.Listener) error {
 		return fmt.Errorf("local: %w", errNilHandler)
 	}
 
-	// Ends the event streams on every return, not only when the caller stops.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	// Closing a connection does not cancel a request whose body is unread.
+	requests, cutRequests := context.WithCancel(context.Background())
+	defer cutRequests()
 
-	httpSrv := k.newHTTPServer(ctx, local)
+	httpSrv := k.newHTTPServer(requests, local)
 	servers := []*http.Server{httpSrv}
 
 	var serving sync.WaitGroup
 
 	if k.enableTS {
+		ts := k.tsHandler(k.tailnet)
+		if ts == nil {
+			return fmt.Errorf("tailnet: %w", errNilHandler)
+		}
+
 		if err := k.tsSrv.Start(); err != nil {
 			return err
 		}
-
-		// Deferred before the drain, so it runs after it: a local request may
-		// still need the node.
-		defer func() {
-			if err := k.tsSrv.Close(); err != nil {
-				logger.Warn("tailscale server shutdown error", slog.Any("error", err))
-			}
-		}()
 
 		localClient, err := k.tsSrv.LocalClient()
 		if err != nil {
 			return err
 		}
 
-		ts := k.tsHandler(localClient)
-		if ts == nil {
-			return fmt.Errorf("tailnet: %w", errNilHandler)
-		}
-
-		tshttpSrv := k.newHTTPServer(ctx, ts)
+		tshttpSrv := k.newHTTPServer(requests, ts)
 		servers = append(servers, tshttpSrv)
 
 		if ts443, err := k.tsSrv.Listen("tcp", ":443"); err != nil {
@@ -495,8 +506,6 @@ func (k *KraWeb) serve(ctx context.Context, localListen net.Listener) error {
 	case serveErr = <-localErr:
 	}
 
-	cancel()
-
 	for _, srv := range servers {
 		serving.Go(func() { drain(srv, logger) })
 	}
@@ -506,31 +515,15 @@ func (k *KraWeb) serve(ctx context.Context, localListen net.Listener) error {
 	return serveErr
 }
 
-func (k *KraWeb) newHTTPServer(stop context.Context, h http.Handler) *http.Server {
+func (k *KraWeb) newHTTPServer(requests context.Context, h http.Handler) *http.Server {
 	return &http.Server{
-		Handler:      endStreams(stop, h),
+		Handler:      h,
+		BaseContext:  func(net.Listener) context.Context { return requests },
 		ErrorLog:     k.stdLogger,
 		ReadTimeout:  5 * time.Minute,
 		WriteTimeout: 5 * time.Minute,
 		IdleTimeout:  2 * time.Minute,
 	}
-}
-
-// endStreams ends an event stream's request context when stop is done. Every
-// other request keeps its own, so it can finish during the drain.
-func endStreams(stop context.Context, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Exactly what a browser's EventSource sends.
-		if r.Header.Get("Accept") == "text/event-stream" {
-			ctx, cancel := context.WithCancel(r.Context())
-			defer cancel()
-			defer context.AfterFunc(stop, cancel)()
-
-			r = r.WithContext(ctx)
-		}
-
-		next.ServeHTTP(w, r)
-	})
 }
 
 func drain(srv *http.Server, logger *slog.Logger) {

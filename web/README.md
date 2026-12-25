@@ -72,7 +72,10 @@ it must not answer or cache gated pages itself.
 
 ## Shutdown
 
-When its context ends, `ListenAndServe` stops accepting, gives in-flight
-requests five seconds to finish, cuts the rest and returns. An event stream
-(`Accept: text/event-stream`) sees its request context end at once, so return
-from the handler on `r.Context().Done()`.
+When its context ends, `ListenAndServe` stops accepting and gives in-flight
+requests five seconds to finish. It then closes the connections that are left,
+cancels their request contexts, closes the tailnet node and returns.
+
+Request contexts do not end when the stop begins, so ordinary requests can
+finish. An event stream never finishes by itself: its handler must also return
+when the service's own context ends, or every stop takes the full five seconds.
