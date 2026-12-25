@@ -12,10 +12,11 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"tailscale.com/client/tailscale/apitype"
 	"tailscale.com/ipn/ipnstate"
@@ -573,126 +574,283 @@ func noindex(next http.Handler) http.Handler {
 
 // The mux answers these itself, before any handler a service registers.
 var muxAnswers = []struct {
-	path string
-	want int
+	method, path string
+	want         int
 }{
-	{"/lokaler//", http.StatusTemporaryRedirect},
-	{"/unknown", http.StatusNotFound},
+	{http.MethodGet, "/lokaler//", http.StatusTemporaryRedirect},
+	{http.MethodGet, "/unknown", http.StatusNotFound},
+	{http.MethodPost, "/lokaler/", http.StatusMethodNotAllowed},
+}
+
+// startServe serves k on a port of its own. stop ends it, done carries what it
+// returned.
+func startServe(t testing.TB, k *KraWeb) (url string, stop context.CancelFunc, done <-chan error) {
+	t.Helper()
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+
+	ch, ended := make(chan error, 1), make(chan struct{})
+	go func() {
+		defer close(ended)
+		ch <- k.serve(ctx, func() (net.Listener, error) { return l, nil })
+	}()
+
+	// Joined, so a failing test does not remove the state directory under tsnet.
+	t.Cleanup(func() { cancel(); <-ended })
+
+	return "http://" + l.Addr().String(), cancel, ch
+}
+
+// recv fails the test instead of hanging it.
+func recv[T any](t testing.TB, ch <-chan T, what string) T {
+	t.Helper()
+
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(2 * drainTimeout):
+		require.FailNow(t, "timed out waiting for "+what)
+		panic("unreachable")
+	}
+}
+
+var testClient = &http.Client{
+	Timeout:       2 * drainTimeout,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+type result struct {
+	body string
+	err  error
+}
+
+func do(method, url string, body io.Reader) <-chan result {
+	ch := make(chan result, 1)
+
+	go func() {
+		req, err := http.NewRequest(method, url, body)
+		if err != nil {
+			ch <- result{err: err}
+			return
+		}
+
+		resp, err := testClient.Do(req)
+		if err != nil {
+			ch <- result{err: err}
+			return
+		}
+
+		b, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		ch <- result{string(b), err}
+	}()
+
+	return ch
 }
 
 func TestLocalMiddlewareWrapsMuxAnswers(t *testing.T) {
-	addr := freeAddr(t)
-	k := mustNewServer(t, ServerConfig{LocalAddr: addr}, WithLocalMiddleware(noindex))
-	k.HandleLocal("/lokaler/", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	k := mustNewServer(t, ServerConfig{LocalAddr: "127.0.0.1:0"}, WithLocalMiddleware(noindex))
+	k.HandleLocal("GET /lokaler/", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() { done <- k.ListenAndServe(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		require.NoError(t, <-done)
-	})
-
-	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	url, stop, done := startServe(t, k)
 
 	for _, tt := range muxAnswers {
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			resp, err := client.Get("http://" + addr + tt.path)
-			require.NoError(c, err)
-			_ = resp.Body.Close()
-			assert.Equal(c, tt.want, resp.StatusCode, tt.path)
-			assert.Equal(c, "noindex", resp.Header.Get("X-Robots-Tag"), tt.path)
-		}, 5*time.Second, 10*time.Millisecond)
+		req, err := http.NewRequest(tt.method, url+tt.path, nil)
+		require.NoError(t, err)
+
+		resp, err := testClient.Do(req)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+
+		require.Equal(t, tt.want, resp.StatusCode, tt.path)
+		require.Equal(t, "noindex", resp.Header.Get("X-Robots-Tag"), tt.path)
 	}
+
+	stop()
+	require.NoError(t, recv(t, done, "serve to return"))
 }
 
 func TestTailnetMiddlewareWrapsMuxAnswers(t *testing.T) {
 	k := mustNewServer(t, ServerConfig{Hostname: "quiz", LocalAddr: "localhost:0", EnableTailscale: true},
 		WithTailnetMiddleware(noindex))
-	k.HandleTSOnly("/lokaler/", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	k.HandleTSOnly("GET /lokaler/", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 
 	for _, tt := range muxAnswers {
 		rec := httptest.NewRecorder()
-		k.tsHandler(fakeStatus{}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tt.path, nil))
+		k.tsHandler(fakeStatus{}).ServeHTTP(rec, httptest.NewRequest(tt.method, tt.path, nil))
 
 		require.Equal(t, tt.want, rec.Code, tt.path)
-		require.Equal(t, "noindex", rec.Header().Get("X-Robots-Tag"), tt.path)
+		require.Equal(t, "noindex", rec.Result().Header.Get("X-Robots-Tag"), tt.path)
 	}
 }
 
-func TestMiddlewareOffByDefault(t *testing.T) {
-	k := mustNewServer(t, ServerConfig{Hostname: "quiz", LocalAddr: "localhost:0", EnableTailscale: true})
+func TestTailnetMiddlewareWrapsRefusals(t *testing.T) {
+	const stranger = "100.64.0.3:40000"
 
-	for _, h := range []http.Handler{k.localHandler(), k.tsHandler(fakeStatus{})} {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/unknown", nil))
-		require.Empty(t, rec.Header().Get("X-Robots-Tag"))
+	self := &ipnstate.Status{
+		Self:         &ipnstate.PeerStatus{DNSName: "quiz.tail1234.ts.net."},
+		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.100")},
+	}
+	k := mustNewServer(t, ServerConfig{Hostname: "quiz", LocalAddr: "localhost:0", EnableTailscale: true},
+		WithTailnetMiddleware(noindex), WithTailnetHostCheck())
+	k.tailnet = fakeTailnet{
+		fakeStatus: fakeStatus{st: self},
+		who:        map[string]*apitype.WhoIsResponse{stranger: opsPeer()},
+	}
+
+	for _, tt := range []struct {
+		name, host, path string
+		want             int
+	}{
+		{"host check", "quiz.evil.example", "/", http.StatusMisdirectedRequest},
+		{"ops gate", "quiz", "/debug/", http.StatusForbidden},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tt.path, nil)
+			req.RemoteAddr = stranger
+			req.Host = tt.host
+			rec := httptest.NewRecorder()
+			k.tsHandler(fakeStatus{st: self}).ServeHTTP(rec, req)
+
+			require.Equal(t, tt.want, rec.Code)
+			require.Equal(t, "noindex", rec.Result().Header.Get("X-Robots-Tag"))
+		})
 	}
 }
 
-// freeAddr reserves a port for ListenAndServe, which hides its listener.
-func freeAddr(t *testing.T) string {
-	t.Helper()
+// A nil handler makes net/http serve http.DefaultServeMux, pprof included.
+func TestNilMiddlewareResultRefused(t *testing.T) {
+	none := func(http.Handler) http.Handler { return nil }
 
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	for name, opt := range map[string]Option{
+		"local":   WithLocalMiddleware(none),
+		"tailnet": WithTailnetMiddleware(none),
+	} {
+		t.Run(name, func(t *testing.T) {
+			k := mustNewServer(t, ServerConfig{Hostname: "kra-test", LocalAddr: "127.0.0.1:0", AuthKey: "tskey-auth-test", EnableTailscale: true},
+				opt, WithTailscaleStateDir(t.TempDir()), WithControlURL("http://127.0.0.1:1"))
+
+			ctx, cancel := context.WithTimeout(t.Context(), drainTimeout)
+			defer cancel()
+
+			require.ErrorIs(t, k.ListenAndServe(ctx), errNilHandler)
+		})
+	}
+}
+
+// The caller may have started the node through TailscaleLocalClient, so a failed
+// start must close it too.
+func TestFailedStartClosesNode(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	require.NoError(t, l.Close())
+	t.Cleanup(func() { _ = taken.Close() })
 
-	return l.Addr().String()
+	for _, tt := range []struct {
+		name, addr string
+		opts       []Option
+	}{
+		{"port taken", taken.Addr().String(), nil},
+		{"nil handler", "127.0.0.1:0", []Option{WithLocalMiddleware(func(http.Handler) http.Handler { return nil })}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			k := mustNewServer(t, ServerConfig{Hostname: "kra-test", LocalAddr: tt.addr, AuthKey: "tskey-auth-test", EnableTailscale: true},
+				append(tt.opts, WithTailscaleStateDir(t.TempDir()), WithControlURL("http://127.0.0.1:1"))...)
+			require.NotNil(t, k.TailscaleLocalClient())
+
+			ctx, cancel := context.WithTimeout(t.Context(), drainTimeout)
+			defer cancel()
+
+			require.Error(t, k.ListenAndServe(ctx))
+			require.ErrorIs(t, k.tsSrv.Close(), net.ErrClosed)
+		})
+	}
 }
 
-// A request in flight at shutdown must finish before ListenAndServe returns,
-// or the process exits under it.
-func TestListenAndServeDrainsBeforeReturn(t *testing.T) {
-	addr := freeAddr(t)
-	k := mustNewServer(t, ServerConfig{LocalAddr: addr})
+// A request in flight at shutdown must finish before serve returns, or the
+// process exits under it. It may need the node until then.
+func TestServeDrainsBeforeReturn(t *testing.T) {
+	k := mustNewServer(t, ServerConfig{Hostname: "kra-test", LocalAddr: "127.0.0.1:0", AuthKey: "tskey-auth-test", EnableTailscale: true},
+		WithTailscaleStateDir(t.TempDir()), WithControlURL("http://127.0.0.1:1"))
 
 	started, release := make(chan struct{}), make(chan struct{})
+	letGo := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(letGo)
+
 	k.HandleLocal("/slow", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		close(started)
 		<-release
+
+		if _, err := k.tailnet.StatusWithoutPeers(r.Context()); err != nil {
+			_, _ = w.Write([]byte(err.Error()))
+			return
+		}
+
 		_, _ = w.Write([]byte("done"))
 	}))
 
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() { done <- k.ListenAndServe(ctx) }()
+	url, stop, done := startServe(t, k)
+	got := do(http.MethodGet, url+"/slow", nil)
+	recv(t, started, "the handler to start")
 
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		conn, err := net.Dial("tcp", addr)
-		require.NoError(c, err)
-		_ = conn.Close()
-	}, 5*time.Second, 10*time.Millisecond)
+	stop()
 
-	type result struct {
-		body string
-		err  error
-	}
-	got := make(chan result, 1)
-	go func() {
-		resp, err := http.Get("http://" + addr + "/slow")
-		if err != nil {
-			got <- result{err: err}
-			return
+	// Refused connections mean the shutdown is under way.
+	require.Eventually(t, func() bool {
+		conn, err := net.Dial("tcp", strings.TrimPrefix(url, "http://"))
+		if err == nil {
+			_ = conn.Close()
 		}
-		b, err := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		got <- result{string(b), err}
-	}()
 
-	<-started
-	cancel()
+		return err != nil
+	}, time.Second, 5*time.Millisecond)
 
 	select {
 	case err := <-done:
-		t.Fatalf("ListenAndServe returned (%v) with a request in flight", err)
+		t.Fatalf("serve returned (%v) with a request in flight", err)
 	case <-time.After(200 * time.Millisecond):
 	}
 
-	close(release)
-	require.NoError(t, <-done)
+	letGo()
 
-	r := <-got
-	require.NoError(t, r.err)
-	require.Equal(t, "done", r.body)
+	require.Equal(t, result{body: "done"}, recv(t, got, "the slow answer"))
+	require.NoError(t, recv(t, done, "serve to return"))
+}
+
+// A request that outlives the drain loses its connection and its context.
+func TestServeCutsAfterDrain(t *testing.T) {
+	for _, tt := range []struct {
+		name, method string
+		body         io.Reader
+	}{
+		{"get", http.MethodGet, nil},
+		// net/http does not notice a closed connection while a body is unread.
+		{"unread body", http.MethodPost, strings.NewReader("unread")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			k := mustNewServer(t, ServerConfig{LocalAddr: "127.0.0.1:0"})
+			started, ended := make(chan struct{}), make(chan struct{})
+			k.HandleLocal("/open", http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				close(started)
+				<-r.Context().Done()
+				close(ended)
+			}))
+
+			url, stop, done := startServe(t, k)
+			got := do(tt.method, url+"/open", tt.body)
+			recv(t, started, "the handler to start")
+
+			begin := time.Now()
+			stop()
+			require.NoError(t, recv(t, done, "serve to return"))
+			require.GreaterOrEqual(t, time.Since(begin), drainTimeout)
+
+			recv(t, ended, "the request context to end")
+			require.Error(t, recv(t, got, "the cut answer").err)
+		})
+	}
 }
