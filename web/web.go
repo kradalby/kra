@@ -72,6 +72,10 @@ type KraWeb struct {
 
 type Option = func(c *KraWeb)
 
+// errNilHandler stops a server that would otherwise fall back to
+// http.DefaultServeMux, where net/http/pprof registers itself ungated.
+var errNilHandler = errors.New("middleware returned a nil handler")
+
 func WithControlURL(url string) Option {
 	return func(kw *KraWeb) {
 		kw.controlURL = url
@@ -126,16 +130,20 @@ func WithTailnetHostCheck() Option {
 	}
 }
 
-// WithLocalMiddleware wraps everything the local listener serves, the mux's
-// own answers (404, 405, the redirect for an unclean path) included.
+// WithLocalMiddleware wraps the local listener's whole handler, the mux's own
+// answers (404, 405, the redirect for an unclean path) included. What
+// net/http sends by itself (a malformed request, OPTIONS *, 100 Continue) goes
+// without. A second use replaces the first.
 func WithLocalMiddleware(mw func(http.Handler) http.Handler) Option {
 	return func(kw *KraWeb) {
 		kw.localWrap = mw
 	}
 }
 
-// WithTailnetMiddleware wraps everything the tailnet listener serves: the
-// mux's own answers and the refusals of the host check and the ops gate too.
+// WithTailnetMiddleware is WithLocalMiddleware for the tailnet listener. It
+// also wraps the refusals of the host check and the ops gate, so it runs before
+// them: it sees callers nobody has checked yet, and must not answer or cache
+// gated pages itself.
 func WithTailnetMiddleware(mw func(http.Handler) http.Handler) Option {
 	return func(kw *KraWeb) {
 		kw.tsWrap = mw
@@ -468,6 +476,11 @@ func (k *KraWeb) serve(ctx context.Context, listenLocal func() (net.Listener, er
 		}
 	}
 
+	local := k.localHandler()
+	if local == nil {
+		return fmt.Errorf("local: %w", errNilHandler)
+	}
+
 	localListen, err := listenLocal()
 	if err != nil {
 		return err
@@ -478,23 +491,33 @@ func (k *KraWeb) serve(ctx context.Context, listenLocal func() (net.Listener, er
 	requests, cutRequests := context.WithCancel(context.Background())
 	defer cutRequests()
 
-	httpSrv := k.newHTTPServer(requests, k.localHandler())
+	httpSrv := k.newHTTPServer(requests, local)
 	servers := []*http.Server{httpSrv}
 
 	var serving sync.WaitGroup
 
 	if k.enableTS {
+		ts := k.tsHandler(k.tailnet)
+		if ts == nil {
+			return fmt.Errorf("tailnet: %w", errNilHandler)
+		}
+
 		localClient, err := k.tsSrv.LocalClient()
 		if err != nil {
 			return err
 		}
 
-		pages := k.newHTTPServer(requests, k.tsHandler(k.tailnet))
+		pages := k.newHTTPServer(requests, ts)
 		servers = append(servers, pages)
 		ports := []tailnetPort{{pages, ":443", localClient.GetCertificate}, {pages, ":80", nil}}
 
 		for _, l := range k.tsListeners {
-			port := tailnetPort{k.newHTTPServer(requests, k.guard(k.tailnet, l.Handler)), l.Addr, localClient.GetCertificate}
+			h := k.guard(k.tailnet, l.Handler)
+			if h == nil {
+				return fmt.Errorf("tailnet listener %q: %w", l.Addr, errNilHandler)
+			}
+
+			port := tailnetPort{k.newHTTPServer(requests, h), l.Addr, localClient.GetCertificate}
 			if l.Plain {
 				port.getCert = nil
 			}

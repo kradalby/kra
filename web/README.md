@@ -68,10 +68,12 @@ that some peers may reach while the pages on `:443` stay closed to them. The hos
 check and the tailnet middleware cover it. The server ends a response after five
 minutes; a handler that waits longer lifts that with `http.ResponseController`.
 
-To set a header on every response, the mux's own 404, 405 and path-cleaning
-redirect included, wrap the listener: `WithLocalMiddleware(mw)` and
-`WithTailnetMiddleware(mw)`. The tailnet one sits outside the host check and
-the ops gate, so their refusals carry it too.
+To set a header on every response a handler gives, the mux's own 404, 405 and
+path-cleaning redirect included, wrap the listener: `WithLocalMiddleware(mw)`
+and `WithTailnetMiddleware(mw)`. Only what `net/http` sends by itself (a
+malformed request, `OPTIONS *`, `100 Continue`) goes without. The tailnet one
+sits outside the host check and the ops gate, so their refusals carry it too;
+it must not answer or cache gated pages itself.
 
 ## Shutdown
 
