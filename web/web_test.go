@@ -712,6 +712,60 @@ func TestTailnetMiddlewareWrapsMuxAnswers(t *testing.T) {
 	}
 }
 
+func TestTailnetMiddlewareWrapsRefusals(t *testing.T) {
+	const stranger = "100.64.0.3:40000"
+
+	self := &ipnstate.Status{
+		Self:         &ipnstate.PeerStatus{DNSName: "quiz.tail1234.ts.net."},
+		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.100")},
+	}
+	k := mustNewServer(t, ServerConfig{Hostname: "quiz", LocalAddr: "localhost:0", EnableTailscale: true},
+		WithTailnetMiddleware(noindex), WithTailnetHostCheck())
+	k.tailnet = fakeTailnet{
+		fakeStatus: fakeStatus{st: self},
+		who:        map[string]*apitype.WhoIsResponse{stranger: opsPeer()},
+	}
+
+	for _, tt := range []struct {
+		name, host, path string
+		want             int
+	}{
+		{"host check", "quiz.evil.example", "/", http.StatusMisdirectedRequest},
+		{"ops gate", "quiz", "/debug/", http.StatusForbidden},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tt.path, nil)
+			req.RemoteAddr = stranger
+			req.Host = tt.host
+			rec := httptest.NewRecorder()
+			k.tsHandler(fakeStatus{st: self}).ServeHTTP(rec, req)
+
+			require.Equal(t, tt.want, rec.Code)
+			require.Equal(t, "noindex", rec.Result().Header.Get("X-Robots-Tag"))
+		})
+	}
+}
+
+// A nil handler makes net/http serve http.DefaultServeMux, pprof included.
+func TestNilMiddlewareResultRefused(t *testing.T) {
+	none := func(http.Handler) http.Handler { return nil }
+
+	for name, opt := range map[string]Option{
+		"local":   WithLocalMiddleware(none),
+		"tailnet": WithTailnetMiddleware(none),
+	} {
+		t.Run(name, func(t *testing.T) {
+			k := mustNewServer(t, ServerConfig{Hostname: "kra-test", LocalAddr: "127.0.0.1:0", AuthKey: "tskey-auth-test", EnableTailscale: true},
+				opt, WithTailscaleStateDir(t.TempDir()), WithControlURL("http://127.0.0.1:1"))
+
+			ctx, cancel := context.WithTimeout(t.Context(), drainTimeout)
+			defer cancel()
+
+			require.ErrorIs(t, k.ListenAndServe(ctx), errNilHandler)
+		})
+	}
+}
+
 // The caller may have started the node through TailscaleLocalClient, so a failed
 // start must close it too.
 func TestFailedStartClosesNode(t *testing.T) {
@@ -719,15 +773,25 @@ func TestFailedStartClosesNode(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = taken.Close() })
 
-	k := mustNewServer(t, ServerConfig{Hostname: "kra-test", LocalAddr: taken.Addr().String(), AuthKey: "tskey-auth-test", EnableTailscale: true},
-		WithTailscaleStateDir(t.TempDir()), WithControlURL("http://127.0.0.1:1"))
-	require.NotNil(t, k.TailscaleLocalClient())
+	for _, tt := range []struct {
+		name, addr string
+		opts       []Option
+	}{
+		{"port taken", taken.Addr().String(), nil},
+		{"nil handler", "127.0.0.1:0", []Option{WithLocalMiddleware(func(http.Handler) http.Handler { return nil })}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			k := mustNewServer(t, ServerConfig{Hostname: "kra-test", LocalAddr: tt.addr, AuthKey: "tskey-auth-test", EnableTailscale: true},
+				append(tt.opts, WithTailscaleStateDir(t.TempDir()), WithControlURL("http://127.0.0.1:1"))...)
+			require.NotNil(t, k.TailscaleLocalClient())
 
-	ctx, cancel := context.WithTimeout(t.Context(), drainTimeout)
-	defer cancel()
+			ctx, cancel := context.WithTimeout(t.Context(), drainTimeout)
+			defer cancel()
 
-	require.Error(t, k.ListenAndServe(ctx))
-	require.ErrorIs(t, k.tsSrv.Close(), net.ErrClosed)
+			require.Error(t, k.ListenAndServe(ctx))
+			require.ErrorIs(t, k.tsSrv.Close(), net.ErrClosed)
+		})
+	}
 }
 
 // served is a KraWeb with h on every kind of listener.
@@ -883,6 +947,24 @@ func TestTailnetListenerServes(t *testing.T) {
 
 	stop()
 	require.NoError(t, recv(t, done, "serve to return"))
+}
+
+// A middleware may refuse one handler only, so each port has its own check.
+func TestTailnetListenerNilMiddlewareResultRefused(t *testing.T) {
+	api := http.NewServeMux()
+	k := mustNewServer(t, ServerConfig{Hostname: "kra-test", LocalAddr: "127.0.0.1:0", AuthKey: "tskey-auth-test", EnableTailscale: true},
+		WithTailscaleStateDir(t.TempDir()), WithControlURL("http://127.0.0.1:1"),
+		WithTailnetListener(TailnetListener{Addr: ":8443", Handler: api}),
+		WithTailnetMiddleware(func(h http.Handler) http.Handler {
+			if h == http.Handler(api) {
+				return nil
+			}
+
+			return h
+		}))
+
+	_, _, done := startServe(t, k)
+	require.ErrorIs(t, recv(t, done, "serve to return"), errNilHandler)
 }
 
 func TestTailnetListenerHostCheck(t *testing.T) {
