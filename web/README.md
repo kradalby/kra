@@ -63,6 +63,11 @@ For a service with a tailnet-only admin:
 - pass `WithTailnetHostCheck()`: refuses every tailnet request whose Host is
   not this node (DNS rebinding), not only the ops endpoints
 
+`WithTailnetListener` adds a tailnet port with a handler of its own, for an API
+that some peers may reach while the pages on `:443` stay closed to them. The host
+check and the tailnet middleware cover it. The server ends a response after five
+minutes; a handler that waits longer lifts that with `http.ResponseController`.
+
 To set a header on every response, the mux's own 404, 405 and path-cleaning
 redirect included, wrap the listener: `WithLocalMiddleware(mw)` and
 `WithTailnetMiddleware(mw)`. The tailnet one sits outside the host check and

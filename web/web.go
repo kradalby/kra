@@ -51,12 +51,16 @@ type KraWeb struct {
 	noOps bool
 	// hostCheck refuses tailnet requests whose Host is not this node.
 	hostCheck bool
+	// tsListeners are served beside :443 and :80.
+	tsListeners []TailnetListener
 	// localWrap and tsWrap wrap all a listener serves; nil leaves it bare.
 	localWrap, tsWrap func(http.Handler) http.Handler
 
 	mux   *http.ServeMux
 	tsmux *http.ServeMux
 	tsSrv *tsnet.Server
+	// tsListen is tsSrv.Listen; a test swaps in loopback.
+	tsListen func(network, addr string) (net.Listener, error)
 
 	// tailnet identifies ops callers; a test swaps in a fake.
 	tailnet tsauth.Tailnet
@@ -138,6 +142,44 @@ func WithTailnetMiddleware(mw func(http.Handler) http.Handler) Option {
 	}
 }
 
+// TailnetListener is one more port on the tailnet, with a handler of its own.
+// The host check and the tailnet middleware cover it; Handle, HandleTSOnly
+// and the ops endpoints stay off it. The policy can then give a peer this
+// port and not the pages on :443.
+type TailnetListener struct {
+	// Addr is the port, e.g. ":8443".
+	Addr    string
+	Handler http.Handler
+	// Plain serves HTTP without TLS, for a control server that issues no
+	// certificates. WireGuard encrypts it all the same.
+	Plain bool
+}
+
+func (l TailnetListener) check() error {
+	host, port, err := net.SplitHostPort(l.Addr)
+
+	switch {
+	case err != nil:
+		return fmt.Errorf("tailnet listener: %w", err)
+	case host != "" || port == "" || port == "0":
+		return fmt.Errorf("tailnet listener %q: want \":port\"", l.Addr)
+	case port == "80" || port == "443":
+		return fmt.Errorf("tailnet listener %q: the port is taken by Handle", l.Addr)
+	case l.Handler == nil:
+		return fmt.Errorf("tailnet listener %q: no handler", l.Addr)
+	default:
+		return nil
+	}
+}
+
+// WithTailnetListener serves l beside the tailnet's :443 and :80. Repeat it
+// for more ports.
+func WithTailnetListener(l TailnetListener) Option {
+	return func(kw *KraWeb) {
+		kw.tsListeners = append(kw.tsListeners, l)
+	}
+}
+
 func WithAuthKey(key string) Option {
 	return func(kw *KraWeb) {
 		kw.authKey = key
@@ -171,6 +213,12 @@ func NewServer(cfg ServerConfig, opts ...Option) (*KraWeb, error) {
 		return k, nil
 	}
 
+	for _, l := range k.tsListeners {
+		if err := l.check(); err != nil {
+			return nil, err
+		}
+	}
+
 	if k.hostname == "" {
 		return nil, errors.New("tailscale hostname is required when enabling tailscale")
 	}
@@ -196,6 +244,7 @@ func NewServer(cfg ServerConfig, opts ...Option) (*KraWeb, error) {
 		Dir:        k.tsStateDir,
 	}
 
+	k.tsListen = k.tsSrv.Listen
 	k.tailnet = lazyTailnet{k.tsSrv}
 
 	// A mux of their own, so one gate covers all the ops endpoints.
@@ -404,59 +453,43 @@ func (k *KraWeb) ListenAndServe(ctx context.Context) error {
 			return err
 		}
 
-		tshttpSrv := &http.Server{
-			Handler:      k.tsHandler(localClient),
-			ErrorLog:     k.stdLogger,
-			ReadTimeout:  5 * time.Minute,
-			WriteTimeout: 5 * time.Minute,
-			IdleTimeout:  2 * time.Minute,
-			Addr:         ":80",
+		pages := tailnetServer(k.tsHandler(localClient), k.stdLogger)
+		servers := []*http.Server{pages}
+
+		go k.serveTailnet(pages, ":443", localClient.GetCertificate)
+		go k.serveTailnet(pages, ":80", nil)
+
+		for _, l := range k.tsListeners {
+			srv := tailnetServer(k.guard(localClient, l.Handler), k.stdLogger)
+			servers = append(servers, srv)
+
+			getCert := localClient.GetCertificate
+			if l.Plain {
+				getCert = nil
+			}
+
+			go k.serveTailnet(srv, l.Addr, getCert)
 		}
 
 		shutdowns.Go(func() {
 			<-ctx.Done()
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if err := tshttpSrv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				logger.Warn("tailscale http shutdown error", slog.Any("error", err))
+
+			var draining sync.WaitGroup
+			for _, srv := range servers {
+				draining.Go(func() {
+					if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+						logger.Warn("tailscale http shutdown error", slog.Any("error", err))
+					}
+				})
 			}
+			draining.Wait()
+
 			if err := k.tsSrv.Close(); err != nil {
 				logger.Warn("tailscale server shutdown error", slog.Any("error", err))
 			}
 		})
-
-		// Starting HTTPS server
-		go func() {
-			ts443, err := k.tsSrv.Listen("tcp", ":443")
-			if err != nil {
-				logger.Error("failed to start https server", slog.Any("error", err))
-				return
-			}
-
-			ts443 = tls.NewListener(ts443, &tls.Config{
-				GetCertificate: localClient.GetCertificate,
-			})
-
-			logger.Info("Serving https via Tailscale", slog.String("hostname", k.hostname))
-
-			if err := tshttpSrv.Serve(ts443); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				logger.Error("failed to start https server in Tailscale", slog.Any("error", err))
-			}
-		}()
-
-		go func() {
-			ts80, err := k.tsSrv.Listen("tcp", ":80")
-			if err != nil {
-				logger.Error("failed to start http server", slog.Any("error", err))
-				return
-			}
-
-			logger.Info("Serving http via Tailscale", slog.String("hostname", k.hostname))
-
-			if err := tshttpSrv.Serve(ts80); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				logger.Error("failed to start http server in Tailscale", slog.Any("error", err))
-			}
-		}()
 	}
 
 	httpSrv := &http.Server{
@@ -490,6 +523,39 @@ func (k *KraWeb) ListenAndServe(ctx context.Context) error {
 	return nil
 }
 
+func tailnetServer(h http.Handler, log *log.Logger) *http.Server {
+	return &http.Server{
+		Handler:      h,
+		ErrorLog:     log,
+		ReadTimeout:  5 * time.Minute,
+		WriteTimeout: 5 * time.Minute,
+		IdleTimeout:  2 * time.Minute,
+	}
+}
+
+type getCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+
+// serveTailnet serves srv on addr of the node, without TLS if getCert is nil.
+func (k *KraWeb) serveTailnet(srv *http.Server, addr string, getCert getCertificate) {
+	log := k.logger.With(slog.String("hostname", k.hostname), slog.String("addr", addr))
+
+	ln, err := k.tsListen("tcp", addr)
+	if err != nil {
+		log.Error("failed to listen on the tailnet", slog.Any("error", err))
+		return
+	}
+
+	if getCert != nil {
+		ln = tls.NewListener(ln, &tls.Config{GetCertificate: getCert})
+	}
+
+	log.Info("Serving via Tailscale", slog.Bool("tls", getCert != nil))
+
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Error("failed to serve on the tailnet", slog.Any("error", err))
+	}
+}
+
 func firstLabel(s string) string {
 	s, _, _ = strings.Cut(s, ".")
 
@@ -513,9 +579,18 @@ func wrap(mw func(http.Handler) http.Handler, h http.Handler) http.Handler {
 	return mw(h)
 }
 
+// guard puts the host check and the tailnet middleware around h.
+func (k *KraWeb) guard(src statusSource, h http.Handler) http.Handler {
+	if k.hostCheck {
+		h = ownHostOnly(src, k.logger, h)
+	}
+
+	return wrap(k.tsWrap, h)
+}
+
 // tsHandler is what the tailnet listener serves.
 func (k *KraWeb) tsHandler(src statusSource) http.Handler {
-	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return k.guard(src, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Cleaned as the mux will clean it, so no spelling of an ops path
 		// arrives there ungated.
 		switch ops, metrics := opsPath(path.Clean("/" + r.URL.Path)); {
@@ -526,13 +601,7 @@ func (k *KraWeb) tsHandler(src statusSource) http.Handler {
 		default:
 			k.tsmux.ServeHTTP(w, r)
 		}
-	})
-
-	if k.hostCheck {
-		h = ownHostOnly(src, k.logger, h)
-	}
-
-	return wrap(k.tsWrap, h)
+	}))
 }
 
 // ownHostOnly asks the node for its names on every request, so a renamed node
