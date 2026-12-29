@@ -696,3 +696,82 @@ func TestListenAndServeDrainsBeforeReturn(t *testing.T) {
 	require.NoError(t, r.err)
 	require.Equal(t, "done", r.body)
 }
+
+func TestTailnetListenerValidation(t *testing.T) {
+	ok := http.NotFoundHandler()
+
+	for name, l := range map[string]TailnetListener{
+		"no handler":      {Addr: ":8443"},
+		"no port":         {Addr: "8443", Handler: ok},
+		"page port":       {Addr: ":443", Handler: ok},
+		"plain page port": {Addr: ":80", Handler: ok},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := NewServer(ServerConfig{
+				Hostname: "kra-test", LocalAddr: "127.0.0.1:0", EnableTailscale: true,
+			}, WithTailnetListener(l))
+			require.Error(t, err)
+		})
+	}
+}
+
+// The extra port serves its own handler only: no ops endpoints and no page.
+func TestTailnetListenerServes(t *testing.T) {
+	k := mustNewServer(t, ServerConfig{
+		Hostname: "kra-test", LocalAddr: "127.0.0.1:0", EnableTailscale: true,
+	},
+		WithControlURL("http://127.0.0.1:1"),
+		WithTailscaleStateDir(t.TempDir()),
+		WithTailnetMiddleware(noindex),
+		WithTailnetListener(TailnetListener{
+			Addr: ":8443",
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, "api "+r.URL.Path)
+			}),
+			Plain: true,
+		}),
+	)
+	t.Cleanup(func() { _ = k.tsSrv.Close() })
+
+	// Loopback in place of the tailnet, which needs a control server.
+	addrs := map[string]string{":443": freeAddr(t), ":80": freeAddr(t), ":8443": freeAddr(t)}
+	k.tsListen = func(network, addr string) (net.Listener, error) { return net.Listen(network, addrs[addr]) }
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- k.ListenAndServe(ctx) }()
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		resp, err := http.Get("http://" + addrs[":8443"] + "/metrics")
+		require.NoError(c, err)
+		defer func() { _ = resp.Body.Close() }()
+
+		b, err := io.ReadAll(resp.Body)
+		require.NoError(c, err)
+		require.Equal(c, "api /metrics", string(b))
+		require.Equal(c, "noindex", resp.Header.Get("X-Robots-Tag"))
+	}, 10*time.Second, 20*time.Millisecond)
+
+	cancel()
+	require.NoError(t, <-done)
+}
+
+func TestTailnetListenerHostCheck(t *testing.T) {
+	k := mustNewServer(t, ServerConfig{
+		Hostname: "kra-test", LocalAddr: "127.0.0.1:0", EnableTailscale: true,
+	}, WithTailnetHostCheck())
+
+	src := fakeStatus{st: &ipnstate.Status{Self: &ipnstate.PeerStatus{DNSName: "kra-test.example.ts.net."}}}
+	h := k.guard(src, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+
+	for host, want := range map[string]int{
+		"kra-test:8443":     http.StatusNoContent,
+		"evil.example:8443": http.StatusMisdirectedRequest,
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Host = host
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		require.Equal(t, want, w.Code, host)
+	}
+}
