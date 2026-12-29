@@ -25,3 +25,9 @@ func TestScriptIsServed(t *testing.T) {
 	require.Contains(t, rec.Header().Get("Cache-Control"), "immutable")
 	require.Greater(t, rec.Body.Len(), 1000)
 }
+
+// Deferred scripts run in page order and before htmx starts; async ones do not.
+func TestScriptIsDeferred(t *testing.T) {
+	require.Contains(t, Script().Render(), "defer")
+	require.NotContains(t, Script().Render(), "async")
+}

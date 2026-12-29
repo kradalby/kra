@@ -1,10 +1,21 @@
 // Package htmxjs is the htmx script, embedded. Importing this package is
 // what puts the file in a binary, so a service that does not use it does
-// not carry it. The file is the npm release of htmx.org at Version, unchanged
-// (BSD-0-Clause).
+// not carry it. The file is the npm release of htmx.org at Version
+// (BSD-0-Clause) with one change, described below.
 //
 //	k.Handle("GET "+htmxjs.Prefix, htmxjs.Handler())
 //	elem.Head(nil, htmxjs.Script())
+//
+// An extension must run after htmx has loaded and before htmx starts, or htmx
+// overlooks its attributes. Put its script after Script, with defer and never
+// async.
+//
+// The release starts a deferred htmx from a timer, which can fire before the
+// next deferred script has run. The embedded file waits for DOMContentLoaded,
+// which comes after all of them, as htmx 2 did. An update must repeat that:
+// in the startup check, "loading"===document.readyState becomes
+// "complete"!==document.readyState.
+// See https://github.com/bigskysoftware/htmx/issues/4170.
 package htmxjs
 
 import (
