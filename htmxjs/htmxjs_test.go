@@ -25,3 +25,12 @@ func TestScriptIsServed(t *testing.T) {
 	require.Contains(t, rec.Header().Get("Cache-Control"), "immutable")
 	require.Greater(t, rec.Body.Len(), 1000)
 }
+
+// Fails when an update of the file drops the change the package doc describes.
+func TestStartsAfterDeferredScripts(t *testing.T) {
+	js, ok := set().Bytes(name)
+	require.True(t, ok)
+	require.Contains(t, string(js),
+		`"complete"!==document.readyState?document.addEventListener("DOMContentLoaded",`)
+	require.Contains(t, Script().Render(), "defer")
+}

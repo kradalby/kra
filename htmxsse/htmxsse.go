@@ -4,7 +4,10 @@
 // (BSD-0-Clause).
 //
 //	k.Handle("GET "+htmxsse.Prefix, htmxsse.Handler())
-//	elem.Head(nil, htmxsse.Script())
+//	elem.Head(nil, htmxjs.Script(), htmxsse.Script())
+//
+// The order matters: the extension needs htmx to be loaded when it runs. htmxjs
+// makes htmx start only after it has run.
 package htmxsse
 
 import (
