@@ -432,128 +432,155 @@ func (k *KraWeb) TailscaleLocalClient() *tailscale.LocalClient { //nolint:static
 	return localClient
 }
 
+// drainTimeout is how long in-flight requests get to finish at shutdown.
+const drainTimeout = 5 * time.Second
+
+// ListenAndServe serves until ctx is done, then drains: in-flight requests get
+// drainTimeout to finish. After that it closes their connections, cancels their
+// contexts and logs a warning. The tailnet node is closed last, on every return,
+// so call it once. The drain skips hijacked connections: their contexts end too,
+// and closing the node ends the tailnet ones.
+//
+// ctx does not reach the requests, or stopping would cancel the ones that are
+// finishing. A handler that never finishes, such as an event stream, must watch
+// ctx itself or it holds the stop for all of drainTimeout.
 func (k *KraWeb) ListenAndServe(ctx context.Context) error {
+	return k.serve(ctx, func() (net.Listener, error) { return net.Listen("tcp", k.localAddr) })
+}
+
+func (k *KraWeb) serve(ctx context.Context, listenLocal func() (net.Listener, error)) error {
 	logger := k.logger
 
-	// Every return cancels, then waits out the shutdowns, so in-flight
-	// requests finish before the caller can exit.
-	var shutdowns sync.WaitGroup
-	defer shutdowns.Wait()
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
 	if k.enableTS {
-		if err := k.tsSrv.Start(); err != nil {
+		// tsnet forbids Close before Start, and TailscaleLocalClient may have
+		// started the node already: start first, so every return can close it.
+		err := k.tsSrv.Start()
+
+		// Last to run: a request being drained may still need the node.
+		defer func() {
+			if err := k.tsSrv.Close(); err != nil {
+				logger.Warn("tailscale server shutdown error", slog.Any("error", err))
+			}
+		}()
+
+		if err != nil {
 			return err
 		}
+	}
 
+	localListen, err := listenLocal()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = localListen.Close() }()
+
+	// Closing a connection does not cancel a request whose body is unread.
+	requests, cutRequests := context.WithCancel(context.Background())
+	defer cutRequests()
+
+	httpSrv := k.newHTTPServer(requests, k.localHandler())
+	servers := []*http.Server{httpSrv}
+
+	var serving sync.WaitGroup
+
+	if k.enableTS {
 		localClient, err := k.tsSrv.LocalClient()
 		if err != nil {
 			return err
 		}
 
-		pages := tailnetServer(k.tsHandler(localClient), k.stdLogger)
-		servers := []*http.Server{pages}
-
-		go k.serveTailnet(pages, ":443", localClient.GetCertificate)
-		go k.serveTailnet(pages, ":80", nil)
+		pages := k.newHTTPServer(requests, k.tsHandler(k.tailnet))
+		servers = append(servers, pages)
+		ports := []tailnetPort{{pages, ":443", localClient.GetCertificate}, {pages, ":80", nil}}
 
 		for _, l := range k.tsListeners {
-			srv := tailnetServer(k.guard(localClient, l.Handler), k.stdLogger)
-			servers = append(servers, srv)
-
-			getCert := localClient.GetCertificate
+			port := tailnetPort{k.newHTTPServer(requests, k.guard(k.tailnet, l.Handler)), l.Addr, localClient.GetCertificate}
 			if l.Plain {
-				getCert = nil
+				port.getCert = nil
 			}
 
-			go k.serveTailnet(srv, l.Addr, getCert)
+			servers = append(servers, port.srv)
+			ports = append(ports, port)
 		}
 
-		shutdowns.Go(func() {
-			<-ctx.Done()
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-
-			var draining sync.WaitGroup
-			for _, srv := range servers {
-				draining.Go(func() {
-					if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-						logger.Warn("tailscale http shutdown error", slog.Any("error", err))
-					}
-				})
-			}
-			draining.Wait()
-
-			if err := k.tsSrv.Close(); err != nil {
-				logger.Warn("tailscale server shutdown error", slog.Any("error", err))
-			}
-		})
+		// Past every early return, so all that serves gets drained.
+		for _, port := range ports {
+			k.serveTailnet(&serving, port)
+		}
 	}
 
-	httpSrv := &http.Server{
-		Handler:      k.localHandler(),
+	logger.Info("Serving local HTTP", slog.String("addr", k.localAddr))
+
+	localErr := make(chan error, 1)
+
+	go func() { localErr <- httpSrv.Serve(localListen) }()
+
+	var serveErr error
+
+	select {
+	case <-ctx.Done():
+	case serveErr = <-localErr:
+	}
+
+	for _, srv := range servers {
+		serving.Go(func() { drain(srv, logger) })
+	}
+
+	serving.Wait()
+
+	return serveErr
+}
+
+func (k *KraWeb) newHTTPServer(requests context.Context, h http.Handler) *http.Server {
+	return &http.Server{
+		Handler:      h,
+		BaseContext:  func(net.Listener) context.Context { return requests },
 		ErrorLog:     k.stdLogger,
 		ReadTimeout:  5 * time.Minute,
 		WriteTimeout: 5 * time.Minute,
 		IdleTimeout:  2 * time.Minute,
 	}
-
-	localListen, err := net.Listen("tcp", k.localAddr)
-	if err != nil {
-		return err
-	}
-
-	logger.Info("Serving local HTTP", slog.String("addr", k.localAddr))
-
-	shutdowns.Go(func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := httpSrv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Warn("local http shutdown error", slog.Any("error", err))
-		}
-	})
-
-	if err := httpSrv.Serve(localListen); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-
-	return nil
 }
 
-func tailnetServer(h http.Handler, log *log.Logger) *http.Server {
-	return &http.Server{
-		Handler:      h,
-		ErrorLog:     log,
-		ReadTimeout:  5 * time.Minute,
-		WriteTimeout: 5 * time.Minute,
-		IdleTimeout:  2 * time.Minute,
+func drain(srv *http.Server, logger *slog.Logger) {
+	ctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+	defer cancel()
+
+	if err := srv.Shutdown(ctx); err != nil {
+		_ = srv.Close()
+
+		logger.Warn("http shutdown error, closed what was left", slog.Any("error", err))
 	}
 }
 
-type getCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+// tailnetPort is one port of the node, without TLS if getCert is nil.
+type tailnetPort struct {
+	srv     *http.Server
+	addr    string
+	getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+}
 
-// serveTailnet serves srv on addr of the node, without TLS if getCert is nil.
-func (k *KraWeb) serveTailnet(srv *http.Server, addr string, getCert getCertificate) {
-	log := k.logger.With(slog.String("hostname", k.hostname), slog.String("addr", addr))
+// serveTailnet listens before it returns, then serves p in serving.
+func (k *KraWeb) serveTailnet(serving *sync.WaitGroup, p tailnetPort) {
+	log := k.logger.With(slog.String("hostname", k.hostname), slog.String("addr", p.addr))
 
-	ln, err := k.tsListen("tcp", addr)
+	ln, err := k.tsListen("tcp", p.addr)
 	if err != nil {
 		log.Error("failed to listen on the tailnet", slog.Any("error", err))
 		return
 	}
 
-	if getCert != nil {
-		ln = tls.NewListener(ln, &tls.Config{GetCertificate: getCert})
+	if p.getCert != nil {
+		ln = tls.NewListener(ln, &tls.Config{GetCertificate: p.getCert})
 	}
 
-	log.Info("Serving via Tailscale", slog.Bool("tls", getCert != nil))
+	log.Info("Serving via Tailscale", slog.Bool("tls", p.getCert != nil))
 
-	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Error("failed to serve on the tailnet", slog.Any("error", err))
-	}
+	serving.Go(func() {
+		if err := p.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("failed to serve on the tailnet", slog.Any("error", err))
+		}
+	})
 }
 
 func firstLabel(s string) string {
