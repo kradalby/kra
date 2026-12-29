@@ -72,3 +72,15 @@ To set a header on every response, the mux's own 404, 405 and path-cleaning
 redirect included, wrap the listener: `WithLocalMiddleware(mw)` and
 `WithTailnetMiddleware(mw)`. The tailnet one sits outside the host check and
 the ops gate, so their refusals carry it too.
+
+## Shutdown
+
+When its context ends, `ListenAndServe` stops accepting and gives in-flight
+requests five seconds to finish. It then closes the connections that are left,
+cancels their request contexts, closes the tailnet node and returns. A
+server is not reusable after that. The drain skips hijacked connections: their
+contexts end too, and closing the node ends the tailnet ones.
+
+Request contexts do not end when the stop begins, so ordinary requests can
+finish. An event stream never finishes by itself: its handler must also return
+when the service's own context ends, or every stop takes the full five seconds.
